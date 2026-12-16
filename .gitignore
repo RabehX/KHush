@@ -1,0 +1,42 @@
+# Kernel & C/C++ build outputs
+*.o
+*.ko
+*.kpm
+*.a
+*.cmd
+*.mod
+*.mod.c
+*.order
+modules.order
+Module.symvers
+*.symvers
+.tmp_versions/
+lkm/prebuilt/
+lkm/prebuilt-debug/
+
+# Userspace, resolver & test binaries
+cli/khush-ctl
+resolver/build/
+resolver/khush-resolver.dex
+tests/test_khush
+tests/check_symbol
+tests/bench_khush
+
+# WebUI dependencies & generated bundle (built from webui/ into module/webroot/)
+webui/node_modules/
+module/webroot/
+
+# Packaging, CI staging & checksums
+dist/
+out/
+*.zip
+*.tar.gz
+*.sha256
+
+# Editor & OS metadata
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/

@@ -1,0 +1,240 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  DDK_TAG: '20261202'
+
+jobs:
+  build-lkm:
+    name: GKI LKM (${{ matrix.kmi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build symbol verifier
+        run: |
+          mkdir -p out
+          gcc -O2 -static -Wall -Wextra -Werror -Wframe-larger-than=2048 tests/check_symbol.c -o out/check_symbol 2>/dev/null || \
+            gcc -O2 -Wall -Wextra -Werror -Wframe-larger-than=2048 tests/check_symbol.c -o out/check_symbol
+
+      - name: Build & verify ${{ matrix.kmi }} (release + debug)
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            -e KMI="${{ matrix.kmi }}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            "ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-${{ env.DDK_TAG }}" \
+            bash -c '
+              set -euo pipefail
+              trap "chown -R \"${HOST_UID}:${HOST_GID}\" /work/out /work/lkm" EXIT
+              KDIR="${KDIR:-/opt/ddk/kdir/${KMI}}"
+              mkdir -p /work/out/release /work/out/debug
+
+              make -C /work/lkm KDIR="$KDIR" KMI="$KMI" clean
+              make -C /work/lkm KDIR="$KDIR" KMI="$KMI" all
+              cp /work/lkm/khush.ko "/work/out/release/khush-${KMI}.ko"
+              llvm-strip --strip-unneeded "/work/out/release/khush-${KMI}.ko"
+              /work/out/check_symbol "/work/out/release/khush-${KMI}.ko" "$KDIR/vmlinux"
+              ! grep -qa "debug=1 trace_seq=" "/work/out/release/khush-${KMI}.ko"
+
+              make -C /work/lkm KDIR="$KDIR" KMI="$KMI" clean
+              make -C /work/lkm KDIR="$KDIR" KMI="$KMI" KHUSH_DEBUG=1 all
+              cp /work/lkm/khush.ko "/work/out/debug/khush-${KMI}.ko"
+              llvm-strip --strip-unneeded "/work/out/debug/khush-${KMI}.ko"
+              /work/out/check_symbol "/work/out/debug/khush-${KMI}.ko" "$KDIR/vmlinux"
+              grep -qa "debug=1 trace_seq=" "/work/out/debug/khush-${KMI}.ko"
+
+              llvm-objcopy -O binary -R .note -R .note.gnu.build-id -R .comment -S \
+                "$KDIR/vmlinux" "/work/out/Image-${KMI}"
+            '
+
+      - name: QEMU boot smoke test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
+          ./tests/qemu_smoke.sh \
+            "out/Image-${{ matrix.kmi }}" \
+            "out/release/khush-${{ matrix.kmi }}.ko" \
+            "out/qemu-${{ matrix.kmi }}.log"
+
+      - name: Upload QEMU log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-log-${{ matrix.kmi }}
+          path: out/qemu-${{ matrix.kmi }}.log
+          if-no-files-found: ignore
+
+      - name: Upload ${{ matrix.kmi }} release module
+        uses: actions/upload-artifact@v4
+        with:
+          name: lkm-release-${{ matrix.kmi }}
+          path: out/release/khush-${{ matrix.kmi }}.ko
+
+      - name: Upload ${{ matrix.kmi }} debug module
+        uses: actions/upload-artifact@v4
+        with:
+          name: lkm-debug-${{ matrix.kmi }}
+          path: out/debug/khush-${{ matrix.kmi }}.ko
+
+  package:
+    name: Package Module
+    needs: build-lkm
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download GKI release modules
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-release-*
+          merge-multiple: true
+          path: lkm/prebuilt
+
+      - name: Download GKI debug modules
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-debug-*
+          merge-multiple: true
+          path: lkm/prebuilt-debug
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+
+      - name: Ensure Android NDK & build-tools
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          elif ! ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "build-tools;35.0.0"
+          fi
+          if ! ls "$SDK"/build-tools/*/d8 >/dev/null 2>&1; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+
+      - name: Fetch KernelPatch headers
+        run: git clone --depth=1 https://github.com/bmax121/KernelPatch /tmp/KernelPatch
+
+      - name: Build & verify release + debug packages
+        id: meta
+        env:
+          KP_DIR: /tmp/KernelPatch
+        run: |
+          VERSION="$(awk -F= '$1=="version"{print $2; exit}' module/module.prop | tr -d '\r')"
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]] && [ "${GITHUB_REF_NAME:-}" != "$VERSION" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match module.prop version ${VERSION}" >&2
+            exit 1
+          fi
+
+          KHUSH_BUILD=all ./build.sh
+
+          for variant in release debug; do
+            ZIP_NAME="KHush-${VERSION}-${variant}.zip"
+            LIST="$(unzip -Z1 "dist/$ZIP_NAME")"
+            for req in LICENSE LICENSES/GPL-2.0-or-later.txt LICENSES/OFL-1.1.txt bin/khush.kpm bin/khush-ctl bin/khush-resolver.dex webroot/index.html webroot/assets/khush.js; do
+              grep -qx "$req" <<< "$LIST"
+            done
+            for kmi in android12-5.10 android13-5.10 android13-5.15 android14-5.15 android14-6.1 android15-6.6 android16-6.12 android17-6.18; do
+              grep -qx "bin/khush-${kmi}.ko" <<< "$LIST"
+            done
+          done
+
+          REL_PROP="$(unzip -p "dist/KHush-${VERSION}-release.zip" module.prop)"
+          DBG_PROP="$(unzip -p "dist/KHush-${VERSION}-debug.zip" module.prop)"
+          grep -qx "version=${VERSION}" <<< "$REL_PROP"
+          grep -qx "version=${VERSION}-debug" <<< "$DBG_PROP"
+          grep -qx "name=KHush (Debug)" <<< "$DBG_PROP"
+
+          PRERELEASE=false
+          [[ "$VERSION" == *-* ]] && PRERELEASE=true
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KHush-${{ steps.meta.outputs.version }}
+          path: |
+            dist/KHush-${{ steps.meta.outputs.version }}-release.zip
+            dist/KHush-${{ steps.meta.outputs.version }}-debug.zip
+
+  release:
+    name: Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: KHush-${{ needs.package.outputs.version }}
+          path: dist
+
+      - name: Prepare release notes
+        env:
+          VER: ${{ needs.package.outputs.version }}
+        run: |
+          awk -v v="$VER" '
+            $0 ~ "^## \\[?" v "\\]?([[:space:]]|$)" { found=1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > dist/RELEASE_NOTES.md
+          if [ ! -s dist/RELEASE_NOTES.md ]; then
+            echo "KHush $VER" > dist/RELEASE_NOTES.md
+          fi
+          printf '\n> Use `KHush-%s-release.zip` for daily use. Use `KHush-%s-debug.zip` only to collect logs for a bug report.\n' "$VER" "$VER" >> dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ needs.package.outputs.version }}
+          body_path: dist/RELEASE_NOTES.md
+          prerelease: ${{ needs.package.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.package.outputs.prerelease != 'true' && 'true' || 'false' }}
+          files: |
+            dist/KHush-${{ needs.package.outputs.version }}-release.zip
+            dist/KHush-${{ needs.package.outputs.version }}-debug.zip

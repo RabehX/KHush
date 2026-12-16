@@ -1,0 +1,76 @@
+name: App still detected (Hiding issue)
+description: Report a scoped app that still sees a hidden app or folder.
+labels: ["hiding"]
+body:
+  - type: input
+    id: target
+    attributes:
+      label: Detecting app (package name & version)
+      placeholder: e.g. com.example.bank (v4.2.1)
+    validations:
+      required: true
+
+  - type: input
+    id: hidden
+    attributes:
+      label: What was detected?
+      placeholder: e.g. com.example.hidden or /sdcard/MyFolder
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode & level used for the detecting app
+      options:
+        - Selective / Standard
+        - Selective / Strict
+        - Isolation / Standard
+        - Isolation / Strict
+        - Light or Custom
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Device, ROM, Android & Kernel (uname -r)
+      placeholder: e.g. Pixel 9 / Android 16 / 6.1.99-android14-...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: manager
+    attributes:
+      label: Root environment
+      options:
+        - KernelSU
+        - KernelSU Next
+        - SukiSU
+        - ReSukiSU (BakaSU)
+        - KowSU
+        - APatch
+        - Magisk
+        - Temporary / late-load root (DFRoot, GhostLock, ksud late-load)
+        - In-tree kernel build (CONFIG_KHUSH=y)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Debug build report (required)
+      description: Flash `KHush-v*-debug.zip`, force-stop the detecting app, open it once until it detects the hidden item, then tap `Settings -> System status -> Save bug report` (or run `khush-ctl bugreport`) and attach the `khush-bugreport-*.txt` file here.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Verification
+      options:
+        - label: I force-stopped the detecting app after updating rules.
+          required: true
+        - label: I reproduced this on the Debug build (`KHush-v*-debug.zip`) and attached the report.
+          required: true

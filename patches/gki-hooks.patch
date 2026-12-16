@@ -1,0 +1,306 @@
+From: RabehX <rabehx@users.noreply.github.com>
+Subject: [PATCH] khush: add Binder IPC and VFS visibility hooks (GKI 6.12)
+
+Generated and verified against android16-6.12 GKI.
+All hooks compile to no-ops when CONFIG_KHUSH is disabled.
+
+diff --git a/block/ioprio.c b/block/ioprio.c
+index 73301a2..57c64d4 100644
+--- a/block/ioprio.c
++++ b/block/ioprio.c
+@@ -27,6 +27,7 @@
+ #include <linux/blkdev.h>
+ #include <linux/capability.h>
+ #include <linux/syscalls.h>
++#include <linux/khush.h>
+ #include <linux/security.h>
+ #include <linux/pid_namespace.h>
+ 
+@@ -74,6 +75,10 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
+ 	kuid_t uid;
+ 	int ret;
+ 
++#ifdef CONFIG_KHUSH
++	if (khush_ioprio_should_hide(which, who))
++		return -ESRCH;
++#endif
+ 	ret = ioprio_check_cap(ioprio);
+ 	if (ret)
+ 		return ret;
+@@ -190,6 +195,10 @@ SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
+ 	int ret = -ESRCH;
+ 	int tmpio;
+ 
++#ifdef CONFIG_KHUSH
++	if (khush_ioprio_should_hide(which, who))
++		return -ESRCH;
++#endif
+ 	rcu_read_lock();
+ 	switch (which) {
+ 		case IOPRIO_WHO_PROCESS:
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 7bdad83..04db341 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -245,4 +245,5 @@ source "drivers/cdx/Kconfig"
+ 
+ source "drivers/dpll/Kconfig"
+ 
++source "drivers/khush/Kconfig"
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 45d1c3e..d56dffa 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -195,3 +195,4 @@ obj-$(CONFIG_CDX_BUS)		+= cdx/
+ obj-$(CONFIG_DPLL)		+= dpll/
+ 
+ obj-$(CONFIG_S390)		+= s390/
++obj-$(CONFIG_KHUSH)		+= khush/
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index 5da8854..2a9c332 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -59,6 +59,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
++#include <linux/khush.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/security.h>
+ #include <linux/spinlock.h>
+@@ -3275,6 +3276,9 @@ static void binder_transaction(struct binder_proc *proc,
+ 	binder_size_t last_fixup_min_off = 0;
+ 	struct binder_context *context = proc->context;
+ 	int t_debug_id = atomic_inc_return(&binder_last_id);
++#ifdef CONFIG_KHUSH
++	khush_binder_on_tx(tr, reply);
++#endif
+ 	ktime_t t_start_time = ktime_get();
+ 	char *secctx = NULL;
+ 	u32 secctx_sz = 0;
+@@ -4050,6 +4054,9 @@ static void binder_transaction(struct binder_proc *proc,
+ 	 */
+ 	smp_wmb();
+ 	WRITE_ONCE(e->debug_id_done, t_debug_id);
++#ifdef CONFIG_KHUSH
++	khush_binder_on_tx_done();
++#endif
+ 	return;
+ 
+ err_dead_proc_or_thread:
+@@ -4147,6 +4154,9 @@ err_alloc_t_failed:
+ 		thread->return_error.cmd = return_error;
+ 		binder_enqueue_thread_work(thread, &thread->return_error.work);
+ 	}
++#ifdef CONFIG_KHUSH
++	khush_binder_on_tx_done();
++#endif
+ }
+ 
+ static int
+@@ -6050,6 +6060,9 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 	struct binder_proc *proc = filp->private_data;
+ 	struct binder_thread *thread;
+ 	void __user *ubuf = (void __user *)arg;
++#ifdef CONFIG_KHUSH
++	unsigned long khush_ctx[8] = { 0 };
++#endif
+ 
+ 	/*pr_info("binder_ioctl: %d:%d %x %lx\n",
+ 			proc->pid, current->pid, cmd, arg);*/
+@@ -6068,6 +6081,9 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		goto err;
+ 	}
+ 
++#ifdef CONFIG_KHUSH
++	khush_hook_binder_ioctl_enter(cmd, arg, khush_ctx, sizeof(khush_ctx));
++#endif
+ 	switch (cmd) {
+ 	case BINDER_WRITE_READ:
+ 		ret = binder_ioctl_write_read(filp, arg, thread);
+@@ -6265,6 +6281,9 @@ err:
+ 	if (ret && ret != -EINTR)
+ 		pr_info("%d:%d ioctl %x %lx returned %d\n", proc->pid, current->pid, cmd, arg, ret);
+ err_unlocked:
++#ifdef CONFIG_KHUSH
++	khush_hook_binder_ioctl_exit(khush_ctx, sizeof(khush_ctx));
++#endif
+ 	trace_binder_ioctl_done(ret);
+ 	return ret;
+ }
+diff --git a/drivers/android/binder_alloc.c b/drivers/android/binder_alloc.c
+index f36d6d6..45cf557 100644
+--- a/drivers/android/binder_alloc.c
++++ b/drivers/android/binder_alloc.c
+@@ -21,6 +21,7 @@
+ #include <linux/ratelimit.h>
+ #include <asm/cacheflush.h>
+ #include <linux/uaccess.h>
++#include <linux/khush.h>
+ #include <linux/highmem.h>
+ #include <linux/sizes.h>
+ #include "binder_internal.h"
+@@ -1341,6 +1342,10 @@ binder_alloc_copy_user_to_buffer(struct binder_alloc *alloc,
+ 				 const void __user *from,
+ 				 size_t bytes)
+ {
++#ifdef CONFIG_KHUSH
++	binder_size_t khush_off = buffer_offset;
++	size_t khush_bytes = bytes;
++#endif
+ 	if (!check_buffer(alloc, buffer, buffer_offset, bytes))
+ 		return bytes;
+ 
+@@ -1363,6 +1368,9 @@ binder_alloc_copy_user_to_buffer(struct binder_alloc *alloc,
+ 		from += size;
+ 		buffer_offset += size;
+ 	}
++#ifdef CONFIG_KHUSH
++	khush_binder_after_copy(alloc, buffer, khush_off, khush_bytes);
++#endif
+ 	return 0;
+ }
+ 
+diff --git a/fs/namei.c b/fs/namei.c
+index bdc243f..0e0e957 100644
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -40,6 +40,7 @@
+ #include <linux/bitops.h>
+ #include <linux/init_task.h>
+ #include <linux/uaccess.h>
++#include <linux/khush.h>
+ 
+ #include "internal.h"
+ #include "mount.h"
+@@ -512,6 +513,11 @@ int inode_permission(struct mnt_idmap *idmap,
+ {
+ 	int retval;
+ 
++#ifdef CONFIG_KHUSH
++	if (khush_vfs_should_hide_inode(inode))
++		return -ENOENT;
++#endif
++
+ 	retval = sb_permission(inode->i_sb, inode, mask);
+ 	if (retval)
+ 		return retval;
+@@ -919,6 +925,10 @@ static int complete_walk(struct nameidata *nd)
+ 			return -EXDEV;
+ 	}
+ 
++#ifdef CONFIG_KHUSH
++	if (khush_vfs_should_hide_path(&nd->path))
++		return -ENOENT;
++#endif
+ 	if (likely(!(nd->state & ND_JUMPED)))
+ 		return 0;
+ 
+diff --git a/fs/read_write.c b/fs/read_write.c
+index b4204f0..d93c3b2 100644
+--- a/fs/read_write.c
++++ b/fs/read_write.c
+@@ -24,6 +24,7 @@
+ #include "internal.h"
+ 
+ #include <linux/uaccess.h>
++#include <linux/khush.h>
+ #include <asm/unistd.h>
+ 
+ const struct file_operations generic_ro_fops = {
+@@ -1111,6 +1112,11 @@ static ssize_t do_readv(unsigned long fd, const struct iovec __user *vec,
+ static ssize_t do_writev(unsigned long fd, const struct iovec __user *vec,
+ 			 unsigned long vlen, rwf_t flags)
+ {
++#ifdef CONFIG_KHUSH
++	long khush_ret = khush_writev_should_suppress(vec, vlen);
++	if (khush_ret > 0)
++		return khush_ret;
++#endif
+ 	struct fd f = fdget_pos(fd);
+ 	ssize_t ret = -EBADF;
+ 
+diff --git a/fs/readdir.c b/fs/readdir.c
+index 6d29cab..d08aa48 100644
+--- a/fs/readdir.c
++++ b/fs/readdir.c
+@@ -21,6 +21,8 @@
+ #include <linux/unistd.h>
+ #include <linux/compat.h>
+ #include <linux/uaccess.h>
++#include <linux/version.h>
++#include <linux/khush.h>
+ 
+ /*
+  * Some filesystems were never converted to '->iterate_shared()'
+@@ -105,7 +107,13 @@ int iterate_dir(struct file *file, struct dir_context *ctx)
+ 	res = -ENOENT;
+ 	if (!IS_DEADDIR(inode)) {
+ 		ctx->pos = file->f_pos;
++#ifdef CONFIG_KHUSH
++		khush_vfs_enter_dir(file);
++#endif
+ 		res = file->f_op->iterate_shared(file, ctx);
++#ifdef CONFIG_KHUSH
++		khush_vfs_exit_dir();
++#endif
+ 		file->f_pos = ctx->pos;
+ 		fsnotify_access(file);
+ 		file_accessed(file);
+@@ -271,6 +279,10 @@ static bool filldir(struct dir_context *ctx, const char *name, int namlen,
+ 	buf->error = verify_dirent_name(name, namlen);
+ 	if (unlikely(buf->error))
+ 		return false;
++#ifdef CONFIG_KHUSH
++	if (khush_vfs_should_hide_dirent(ino, name, namlen))
++		return true;
++#endif
+ 	buf->error = -EINVAL;	/* only used if we fail.. */
+ 	if (reclen > buf->count)
+ 		return false;
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 1a154c4..295dfd2 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -48,6 +48,7 @@
+ 
+ #include <linux/compat.h>
+ #include <linux/syscalls.h>
++#include <linux/khush.h>
+ #include <linux/kprobes.h>
+ #include <linux/user_namespace.h>
+ #include <linux/time_namespace.h>
+@@ -235,6 +236,10 @@ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
+ 	struct pid *pgrp;
+ 	kuid_t uid;
+ 
++#ifdef CONFIG_KHUSH
++	if (khush_prio_should_hide(which, who))
++		return -ESRCH;
++#endif
+ 	if (which > PRIO_USER || which < PRIO_PROCESS)
+ 		goto out;
+ 
+@@ -305,6 +310,10 @@ SYSCALL_DEFINE2(getpriority, int, which, int, who)
+ 	struct pid *pgrp;
+ 	kuid_t uid;
+ 
++#ifdef CONFIG_KHUSH
++	if (khush_prio_should_hide(which, who))
++		return -ESRCH;
++#endif
+ 	if (which > PRIO_USER || which < PRIO_PROCESS)
+ 		return -EINVAL;
+ 
+@@ -2498,6 +2507,10 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
+ 	unsigned char comm[sizeof(me->comm)];
+ 	long error;
+ 
++#ifdef CONFIG_KHUSH
++	if (option == 0x4B485331)
++		return khush_handle_prctl(arg2, arg3, arg4);
++#endif
+ 	error = security_task_prctl(option, arg2, arg3, arg4, arg5);
+ 	if (error != -ENOSYS)
+ 		return error;

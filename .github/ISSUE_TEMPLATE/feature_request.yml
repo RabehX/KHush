@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a new feature or improvement for KHush.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What would you like to add or improve?
+      description: Keep it short and specific.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reason
+    attributes:
+      label: Why is it useful?
+      description: Explain the use case or problem it solves.
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional context (optional)
+      description: Target Android version, device, or examples if relevant.
+    validations:
+      required: false

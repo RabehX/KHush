@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security policy
+    url: https://github.com/RabehX/KHush/blob/main/SECURITY.md
+    about: Report kernel panics, privilege boundary bugs, or data leaks privately.
+  - name: Contributing & translations
+    url: https://github.com/RabehX/KHush/blob/main/CONTRIBUTING.md
+    about: Guidelines for WebUI locales, OEM parcel layouts, and code contributions.

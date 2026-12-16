@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+obj-m := khush.o
+khush-y := lkm_main.o kcore_policy.o kcore_binder.o kcore_ctl.o
+
+ifneq ($(srcroot),)
+KHUSH_MOD_DIR := $(srcroot)
+else ifeq ($(filter /%,$(src)),)
+KHUSH_MOD_DIR := $(srctree)/$(src)
+else
+KHUSH_MOD_DIR := $(src)
+endif
+
+ccflags-y += -DKHUSH_KBUILD -std=gnu11 -I$(KHUSH_MOD_DIR)/../core -Wno-declaration-after-statement
+ifeq ($(KHUSH_DEBUG),1)
+ccflags-y += -DKHUSH_DEBUG=1
+endif
+CFLAGS_kcore_ctl.o := -Os

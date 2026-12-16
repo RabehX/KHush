@@ -1,0 +1,4 @@
+[
+  { "code": "en", "name": "English", "sub": "English", "dir": "ltr" },
+  { "code": "ar", "name": "العربية", "sub": "Arabic", "dir": "rtl" }
+]
