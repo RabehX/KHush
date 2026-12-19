@@ -6,6 +6,7 @@
   import { t } from "../lib/i18n.svelte.js";
   import {
     DEFAULT_FLAGS,
+    ensureSystemInfoLoaded,
     makePkgEntry,
     store,
     syncPolicy,
@@ -72,6 +73,10 @@
     if (window.scrollY > 0) window.scrollTo(0, 0);
   });
 
+  $effect(() => {
+    if (showSystem) ensureSystemInfoLoaded();
+  });
+
   function measureListTop() {
     if (!otherListEl) return;
     listTop = otherListEl.getBoundingClientRect().top + (window.scrollY || 0);
@@ -79,22 +84,31 @@
 
   $effect(() => {
     let raf = 0;
+    let needMeasure = false;
     const syncViewport = () => {
       raf = 0;
       scrollY = window.scrollY || 0;
-      viewH = window.innerHeight || 850;
-      measureListTop();
+      if (needMeasure) {
+        needMeasure = false;
+        viewH = window.innerHeight || 850;
+        measureListTop();
+      }
     };
-    const onScrollOrResize = () => {
+    const onScroll = () => {
       if (!raf) raf = requestAnimationFrame(syncViewport);
     };
+    const onResize = () => {
+      needMeasure = true;
+      if (!raf) raf = requestAnimationFrame(syncViewport);
+    };
+    needMeasure = true;
     syncViewport();
-    window.addEventListener("scroll", onScrollOrResize, { passive: true });
-    window.addEventListener("resize", onScrollOrResize, { passive: true });
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onResize, { passive: true });
     return () => {
       if (raf) cancelAnimationFrame(raf);
-      window.removeEventListener("scroll", onScrollOrResize);
-      window.removeEventListener("resize", onScrollOrResize);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onResize);
     };
   });
 

@@ -289,12 +289,66 @@ export function makePkgEntry(pkg, uid = 0, label = "", isUser = false, workUid =
   };
 }
 
+let pendingSystemTargets = [];
+let systemInfoPromise = null;
+let loadGen = 0;
+
+async function hydratePkgInfosChunked(targets, byPkg, userSet, gen) {
+  const BATCH = 40;
+  let dirty = false;
+  for (let i = 0; i < targets.length; i += BATCH) {
+    if (gen !== loadGen) return false;
+    const chunk = targets.slice(i, i + BATCH);
+    const infos = getPackagesInfo(chunk);
+    if (infos) {
+      for (const info of infos) {
+        const p = validPkg(info?.packageName);
+        const cur = p && byPkg.get(p);
+        if (!cur || info.error) continue;
+        const isUser = info.isSystem === false || cur.isUser;
+        if (isUser) userSet.add(p);
+        const workUid = typeof info.userId === "number" && info.userId > 0 ? info.userId : cur.workUid;
+        const label = info.appLabel ? String(info.appLabel) : cur.label;
+        byPkg.set(p, makePkgEntry(p, info.uid || cur.uid, label, isUser, workUid));
+        dirty = true;
+      }
+    }
+    if (i + BATCH < targets.length) await yieldMain();
+  }
+  return dirty;
+}
+
+export async function ensureSystemInfoLoaded() {
+  if (!pendingSystemTargets.length) return;
+  if (systemInfoPromise) return systemInfoPromise;
+  const gen = loadGen;
+  const targets = pendingSystemTargets;
+  pendingSystemTargets = [];
+  systemInfoPromise = (async () => {
+    const byPkg = new Map(store.pkgIndex);
+    const userSet = new Set();
+    const dirty = await hydratePkgInfosChunked(targets, byPkg, userSet, gen);
+    if (dirty && gen === loadGen) {
+      const list = Array.from(byPkg.values());
+      list.sort((a, b) => COLLATOR.compare(a.label || a.pkg, b.label || b.pkg));
+      store.pkgIndex = byPkg;
+      store.packages = list;
+    }
+  })().finally(() => {
+    systemInfoPromise = null;
+  });
+  return systemInfoPromise;
+}
+
 export async function refreshPolicyAndApps() {
   if (!hasBridge()) {
     store.loading = false;
     return;
   }
   store.loadError = "";
+  const gen = ++loadGen;
+  pendingSystemTargets = [];
+  systemInfoPromise = null;
 
   try {
     const nativeUser = listPackages("user");
@@ -306,6 +360,7 @@ export async function refreshPolicyAndApps() {
       nativeUser ? Promise.resolve("") : execOk("pm list packages -3 2>/dev/null").catch(() => ""),
       browseDir(store.curDir),
     ]);
+    if (gen !== loadGen) return;
 
     const parsedPol = parsePolicyText(polText);
     replaceMap(store.scopeMap, parsedPol.scope);
@@ -314,6 +369,7 @@ export async function refreshPolicyAndApps() {
     replaceSet(store.pathSet, parsedPol.paths);
 
     await yieldMain();
+    if (gen !== loadGen) return;
 
     const userSet = new Set();
     if (nativeUser) {
@@ -331,14 +387,27 @@ export async function refreshPolicyAndApps() {
       }
     }
 
+    const activePkgs = new Set();
+    for (const [p] of parsedPol.scope) activePkgs.add(p);
+    for (const p of parsedPol.hide) activePkgs.add(p);
+    for (const p of parsedPol.allow) activePkgs.add(p);
+
     const byPkg = new Map();
-    const infoTargets = [];
+    const eagerTargets = [];
+    const lazyTargets = [];
+    const hasFilter = userSet.size > 0;
+    const pushTarget = (pkg, isUser) => {
+      if (!hasFilter || isUser || activePkgs.has(pkg)) eagerTargets.push(pkg);
+      else lazyTargets.push(pkg);
+    };
+
     if (nativeAll) {
       for (const p of nativeAll) {
         const c = validPkg(p);
         if (c && !byPkg.has(c)) {
-          byPkg.set(c, makePkgEntry(c, 0, "", userSet.has(c), 0));
-          infoTargets.push(c);
+          const isUser = userSet.has(c);
+          byPkg.set(c, makePkgEntry(c, 0, "", isUser, 0));
+          pushTarget(c, isUser);
         }
       }
     } else {
@@ -346,35 +415,27 @@ export async function refreshPolicyAndApps() {
       for (const x of (Array.isArray(parsed) ? parsed : [])) {
         const c = validPkg(x?.pkg);
         if (c && !byPkg.has(c)) {
-          byPkg.set(c, makePkgEntry(c, x.uid || 0, "", userSet.has(c), 0));
-          infoTargets.push(c);
+          const isUser = userSet.has(c);
+          byPkg.set(c, makePkgEntry(c, x.uid || 0, "", isUser, 0));
+          pushTarget(c, isUser);
         }
       }
     }
-    const infos = getPackagesInfo(infoTargets);
-    if (infos) {
-      for (const info of infos) {
-        const p = validPkg(info?.packageName);
-        const cur = p && byPkg.get(p);
-        if (!cur || info.error) continue;
-        const isUser = info.isSystem === false || cur.isUser;
-        if (isUser) userSet.add(p);
-        const workUid = typeof info.userId === "number" && info.userId > 0 ? info.userId : cur.workUid;
-        const label = info.appLabel ? String(info.appLabel) : cur.label;
-        byPkg.set(p, makePkgEntry(p, info.uid || cur.uid, label, isUser, workUid));
-      }
-    }
+
+    await hydratePkgInfosChunked(eagerTargets, byPkg, userSet, gen);
+    if (gen !== loadGen) return;
 
     const list = Array.from(byPkg.values());
     list.sort((a, b) => COLLATOR.compare(a.label || a.pkg, b.label || b.pkg));
 
+    pendingSystemTargets = lazyTargets;
     store.hasUserFilter = userSet.size > 0;
     store.pkgIndex = byPkg;
     store.packages = list;
   } catch (err) {
     store.loadError = err?.message || "Failed to read installed packages";
   } finally {
-    store.loading = false;
+    if (gen === loadGen) store.loading = false;
   }
 }
 

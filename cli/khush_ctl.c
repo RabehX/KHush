@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -33,6 +34,9 @@
 #define KHUSH_PACKAGES_LIST "/data/system/packages.list"
 
 #define KHUSH_PRCTL_MAGIC     0x4B485331
+#ifndef KHUSH_FS_IOC_GETVERSION
+#define KHUSH_FS_IOC_GETVERSION _IOR('v', 1, long)
+#endif
 #define KHUSH_NR_SUPERCALL    45
 #define SUPERCALL_KPM_LOAD    0x1020
 #define SUPERCALL_KPM_UNLOAD  0x1021
@@ -240,9 +244,20 @@ static long send_ctl(const char *key, const char *args, char *out, size_t cap)
 {
     if (out && cap > 0) out[0] = '\0';
 
+    struct khush_ctl_req req;
+    req.cmd_ptr  = (uint64_t)(uintptr_t)args;
+    req.out_ptr  = (uint64_t)(uintptr_t)out;
+    req.out_len  = (uint32_t)cap;
+    req.reserved = 0U;
+
     errno = 0;
-    long rc = prctl(KHUSH_PRCTL_MAGIC, (unsigned long)args, (unsigned long)out,
-                    (unsigned long)cap, 0);
+    long rc = syscall(SYS_reboot, (long)KHUSH_CTL_MAGIC1, (long)KHUSH_CTL_MAGIC2,
+                      0L, (long)&req);
+    if (rc == 0 || (rc < 0 && errno != EINVAL)) return rc;
+
+    errno = 0;
+    rc = prctl(KHUSH_PRCTL_MAGIC, (unsigned long)args, (unsigned long)out,
+               (unsigned long)cap, 0);
     if (rc == 0 || (rc < 0 && errno != EINVAL)) return rc;
 
     return syscall(KHUSH_NR_SUPERCALL, key, kp_ver_cmd(SUPERCALL_KPM_CONTROL),
@@ -327,14 +342,27 @@ static int calibrate_kernel_all(const char *key, int force)
     return rc;
 }
 
+static uint32_t read_path_igen(const char *path, mode_t mode)
+{
+    if (!S_ISREG(mode) && !S_ISDIR(mode)) return 0U;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0U;
+    long gen = 0;
+    int rc = ioctl(fd, KHUSH_FS_IOC_GETVERSION, &gen);
+    close(fd);
+    return (rc == 0 && gen > 0) ? (uint32_t)gen : 0U;
+}
+
 static void push_path_ino(const char *key, const char *path, uint32_t owner_appid, int iso_only)
 {
     struct stat st;
     if (lstat(path, &st) != 0) return;
-    char cmd[128], out[64];
-    if (owner_appid || iso_only) {
-        snprintf(cmd, sizeof(cmd), "ino %u %llu %u %d",
-                 to_kdev(st.st_dev), (unsigned long long)st.st_ino, owner_appid, iso_only ? 1 : 0);
+    uint32_t gen = read_path_igen(path, st.st_mode);
+    char cmd[160], out[64];
+    if (owner_appid || iso_only || gen) {
+        snprintf(cmd, sizeof(cmd), "ino %u %llu %u %d %u",
+                 to_kdev(st.st_dev), (unsigned long long)st.st_ino,
+                 owner_appid, iso_only ? 1 : 0, gen);
     } else {
         snprintf(cmd, sizeof(cmd), "ino %u %llu",
                  to_kdev(st.st_dev), (unsigned long long)st.st_ino);

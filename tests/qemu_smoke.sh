@@ -46,6 +46,10 @@ if [ -z "${CROSS_CC:-}" ]; then
 fi
 [ -n "${CROSS_CC:-}" ] || { echo "FAIL: no aarch64 static compiler found (install gcc-aarch64-linux-gnu or set CROSS_CC)" >&2; exit 2; }
 
+CORE_VER="$(sed -n 's/^#define[[:space:]]\+KHUSH_VERSION[[:space:]]\+"\([^"]*\)"/\1/p' "$ROOT/core/core.h" | head -n 1)"
+[ -n "$CORE_VER" ] || { echo "FAIL: could not read KHUSH_VERSION from core/core.h" >&2; exit 2; }
+EXPECT_DEBUG="${KHUSH_SMOKE_DEBUG:-0}"
+
 "$CROSS_CC" -O2 -static -Wall -Wextra -Werror -I"$ROOT/core" "$ROOT/cli/khush_ctl.c" -o "$WORKDIR/khush-ctl"
 
 cat << 'EOF' > "$WORKDIR/smoke_init.c"
@@ -60,6 +64,7 @@ cat << 'EOF' > "$WORKDIR/smoke_init.c"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -67,7 +72,15 @@ cat << 'EOF' > "$WORKDIR/smoke_init.c"
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifndef KHUSH_EXPECT_VER
+#define KHUSH_EXPECT_VER "0.2-beta.1"
+#endif
+#ifndef KHUSH_EXPECT_DEBUG
+#define KHUSH_EXPECT_DEBUG 0
+#endif
 
 #ifndef SYS_ioprio_get
 #define SYS_ioprio_get 31
@@ -261,6 +274,71 @@ static int expect_open_ok(const char *path)
     return 0;
 }
 
+static int expect_access_enoent(const char *path)
+{
+    errno = 0;
+    return (access(path, F_OK) == -1 && errno == ENOENT) ? 0 : 1;
+}
+
+static int expect_readlink_enoent(const char *path)
+{
+    char buf[128];
+    errno = 0;
+    return (readlink(path, buf, sizeof(buf)) == -1 && errno == ENOENT) ? 0 : 1;
+}
+
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static void bench_unwatched_phase(const char *label)
+{
+    pid_t pid = fork();
+    if (pid < 0) fail_msg("bench fork failed");
+    if (pid == 0) {
+        if (setgid(10999) != 0 || setuid(10999) != 0) _exit(1);
+        uint64_t t0 = now_us();
+        for (int i = 0; i < 4000; i++) (void)prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+        uint64_t t_prctl = now_us() - t0;
+
+        t0 = now_us();
+        struct stat st;
+        for (int i = 0; i < 1500; i++) (void)stat("/data/data/com.khush.visible/probe.txt", &st);
+        uint64_t t_stat = now_us() - t0;
+
+        t0 = now_us();
+        for (int i = 0; i < 1000; i++) {
+            int fd = open("/data/data/com.khush.visible/probe.txt", O_RDONLY);
+            if (fd >= 0) close(fd);
+        }
+        uint64_t t_open = now_us() - t0;
+
+        t0 = now_us();
+        for (int i = 0; i < 120; i++) {
+            DIR *d = opendir("/tmp/bench_dir");
+            if (d) {
+                while (readdir(d) != NULL) {}
+                closedir(d);
+            }
+        }
+        uint64_t t_dents = now_us() - t0;
+
+        printf("bench[%s]: prctl4k=%lluus stat1.5k=%lluus open1k=%lluus readdir120x64=%lluus\n",
+               label,
+               (unsigned long long)t_prctl,
+               (unsigned long long)t_stat,
+               (unsigned long long)t_open,
+               (unsigned long long)t_dents);
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) fail_msg("bench[%s] failed", label);
+}
+
 static int probe_ipc_only_child(void)
 {
     int errs = 0;
@@ -275,11 +353,40 @@ static int probe_standard_child(void)
 {
     int errs = 0;
     errs += expect_stat_enoent("/data/data/com.khush.hidden");
+    errs += expect_stat_enoent("/data/data/com.khush.hidden/probe.txt");
+    errs += expect_stat_enoent("/data/data/com.khush.hidden_0700/secret");
+    errs += expect_stat_enoent("/tmp/link_to_hidden");
+    errs += expect_open_enoent("/tmp/link_to_hidden");
+    errs += expect_access_enoent("/data/data/com.khush.hidden");
+    errs += expect_access_enoent("/data/data/com.khush.hidden_0700/secret");
+    errs += expect_readlink_enoent("/data/data/com.khush.hidden/link");
     errs += expect_stat_enoent("/sdcard/KhushSecret");
     errs += expect_stat_ok("/data/data/com.khush.visible");
     errs += expect_stat_ok("/sdcard/KhushNormal");
     errs += expect_stat_ok("/data/data/com.khush.watcher/cache/com.khush.hidden");
     errs += expect_open_enoent("/tmp/khush_ino_target");
+    errs += expect_stat_enoent("/tmp/khush_ino_target");
+
+    /* Relative dirfd + cwd checks */
+    int dfd = open("/data/data", O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) {
+        errs++;
+    } else {
+        struct stat st;
+        errno = 0;
+        if (!(fstatat(dfd, "com.khush.hidden/probe.txt", &st, 0) == -1 && errno == ENOENT)) errs++;
+        errno = 0;
+        if (!(faccessat(dfd, "com.khush.hidden_0700/secret", F_OK, 0) == -1 && errno == ENOENT)) errs++;
+        close(dfd);
+    }
+    if (chdir("/data/data") == 0) {
+        errs += expect_stat_enoent("com.khush.hidden/probe.txt");
+        errs += expect_access_enoent("com.khush.hidden_0700/secret");
+        if (chdir("/") != 0) errs++;
+    } else {
+        errs++;
+    }
+
     errs += check_dir_visibility("/data/data", "com.khush.hidden", "com.khush.visible");
     errs += check_dir_visibility("/sdcard", "KhushSecret", "KhushNormal");
     errno = 0;
@@ -367,10 +474,11 @@ int main(void)
         "/data/data/com.khush.visible", "/data/data/com.khush.system",
         "/data/data/com.khush.other", "/data/data/com.khush.watcher",
         "/data/data/com.khush.watcher/cache", "/sdcard",
-        "/sdcard/KhushSecret", "/sdcard/KhushNormal", "/tmp"
+        "/sdcard/KhushSecret", "/sdcard/KhushNormal", "/tmp", "/tmp/bench_dir"
     };
     for (size_t i = 0; i < sizeof(dirs_755) / sizeof(dirs_755[0]); i++)
         (void)chmod(dirs_755[i], 0755);
+    (void)chmod("/data/data/com.khush.hidden_0700", 0700);
     (void)chmod("/data/adb/khush", 0700);
 
     struct utsname uts;
@@ -379,23 +487,37 @@ int main(void)
     else
         printf("=== KHUSH SMOKE START ===\n");
 
+    bench_unwatched_phase("baseline");
+
     char out[512];
-    printf("[1/8] Loading /khush.ko via khush-ctl insmod\n");
+    printf("[1/9] Loading /khush.ko via khush-ctl insmod\n");
     if (run_ctl(out, sizeof(out), "insmod", "/khush.ko") != 0)
         fail_msg("insmod failed: %s", out);
 
-    printf("[2/8] Verifying empty-boot status\n");
+    printf("[2/9] Verifying empty-boot status\n");
     if (run_ctl(out, sizeof(out), "status", NULL) != 0)
         fail_msg("status failed: %s", out);
     printf("status: %s", out);
     static const char *const req_boot[] = {
-        "ver=0.1 backend=lkm enabled=1", "binder=3", "vfs=3",
+        "ver=" KHUSH_EXPECT_VER " backend=lkm enabled=1", "binder=3", "vfs=3",
         "dents=1", "prio=15", "calib=1 tcalib=1", "gate=0 armed=0"
     };
     for (size_t i = 0; i < sizeof(req_boot) / sizeof(req_boot[0]); i++) {
         if (!strstr(out, req_boot[i]))
             fail_msg("boot status missing '%s': %s", req_boot[i], out);
     }
+    if (KHUSH_EXPECT_DEBUG) {
+        if (!strstr(out, "debug=1 trace_seq="))
+            fail_msg("debug build missing debug=1 marker: %s", out);
+        if (run_ctl(out, sizeof(out), "trace", NULL) != 0 || !strstr(out, "init ok"))
+            fail_msg("debug trace failed: %s", out);
+        if (run_ctl(out, sizeof(out), "trace", "--clear") != 0)
+            fail_msg("debug trace --clear failed: %s", out);
+    } else if (strstr(out, "debug=1")) {
+        fail_msg("release build unexpectedly reports debug=1: %s", out);
+    }
+
+    bench_unwatched_phase("idle_loaded");
 
     char ino_cmd[128], iso_ino_cmd[128];
     fmt_ino_cmd(ino_cmd, sizeof(ino_cmd), "/tmp/khush_ino_target", NULL);
@@ -404,7 +526,7 @@ int main(void)
     pid_t h10300 = spawn_uid_helper(10300);
     if (h10300 < 0) fail_msg("spawn_uid_helper(10300) failed");
 
-    printf("[3/8] Testing IPC_ONLY (gate=1 armed=1)\n");
+    printf("[3/9] Testing IPC_ONLY (gate=1 armed=1)\n");
     must_raw("tx_begin");
     must_raw("watch 10200 1");
     must_raw("hide 10300 com.khush.hidden");
@@ -416,10 +538,11 @@ int main(void)
     if (run_as_uid(10200, probe_ipc_only_child) != 0)
         fail_msg("IPC_ONLY probe failed");
 
-    printf("[4/8] Testing STANDARD (gate=15 armed=15)\n");
+    printf("[4/9] Testing STANDARD (gate=15 armed=15, symlinks, 0700 ENOENT, relpath, getdents64)\n");
     must_raw("tx_begin");
     must_raw("watch 10200 11");
     must_raw("hide 10300 com.khush.hidden");
+    must_raw("hide 10301 com.khush.hidden_0700");
     must_raw("hidepath /sdcard/KhushSecret");
     must_raw(ino_cmd);
     must_raw("tx_commit");
@@ -429,10 +552,11 @@ int main(void)
     if (run_as_uid(10200, probe_standard_child) != 0)
         fail_msg("STANDARD probe failed");
 
-    printf("[5/8] Testing STRICT (gate=63 armed=63)\n");
+    printf("[5/9] Testing STRICT (gate=63 armed=63) + unwatched perf benchmark\n");
     must_raw("tx_begin");
     must_raw("watch 10200 63");
     must_raw("hide 10300 com.khush.hidden");
+    must_raw("hide 10301 com.khush.hidden_0700");
     must_raw("hidepath /sdcard/KhushSecret");
     must_raw(ino_cmd);
     must_raw("tx_commit");
@@ -441,6 +565,51 @@ int main(void)
         fail_msg("STRICT gate mismatch: %s", out);
     if (run_as_uid(10200, probe_strict_child) != 0)
         fail_msg("STRICT probe failed");
+    bench_unwatched_phase("strict_armed");
+
+    printf("[6/9] Running multi-process concurrent stress + rapid reload hammer\n");
+    pid_t workers[4];
+    for (int wi = 0; wi < 4; wi++) {
+        pid_t wp = fork();
+        if (wp < 0) fail_msg("stress fork failed");
+        if (wp == 0) {
+            uid_t wuid = (wi < 2) ? 10200 : 10998;
+            if (setgid(wuid) != 0 || setuid(wuid) != 0) _exit(1);
+            struct stat st;
+            for (int it = 0; it < 200; it++) {
+                (void)stat("/data/data/com.khush.hidden/probe.txt", &st);
+                (void)stat("/data/data/com.khush.visible/probe.txt", &st);
+                (void)access("/data/data/com.khush.hidden_0700/secret", F_OK);
+                int fd = open("/tmp/khush_ino_target", O_RDONLY);
+                if (fd >= 0) close(fd);
+                if ((it & 7) == 0) {
+                    DIR *d = opendir("/data/data");
+                    if (d) { while (readdir(d) != NULL) {} closedir(d); }
+                }
+                (void)getpriority(PRIO_USER, 10300);
+            }
+            _exit(0);
+        }
+        workers[wi] = wp;
+    }
+    for (int r = 0; r < 12; r++) {
+        must_raw("tx_begin");
+        must_raw("watch 10200 63");
+        must_raw("hide 10300 com.khush.hidden");
+        must_raw("hide 10301 com.khush.hidden_0700");
+        must_raw("hidepath /sdcard/KhushSecret");
+        must_raw(ino_cmd);
+        must_raw("tx_commit");
+        if ((r & 3) == 0) {
+            must_raw("enable 0");
+            must_raw("enable 1");
+        }
+    }
+    for (int wi = 0; wi < 4; wi++) {
+        int wst = 0;
+        waitpid(workers[wi], &wst, 0);
+        if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 0) fail_msg("stress worker %d failed", wi);
+    }
     kill_helper(h10300);
 
     if (run_ctl(out, sizeof(out), "status", NULL) != 0 ||
@@ -450,7 +619,7 @@ int main(void)
         !has_nonzero_counter(out, "prio_hushed="))
         fail_msg("STRICT counters did not increment: %s", out);
 
-    printf("[6/8] Testing ALLOWLIST (Isolation) + mixed DENYLIST\n");
+    printf("[7/9] Testing ALLOWLIST (Isolation) + mixed DENYLIST\n");
     pid_t h10400 = spawn_uid_helper(10400);
     pid_t h10500 = spawn_uid_helper(10500);
     if (h10400 < 0 || h10500 < 0) fail_msg("spawn_uid_helper(10400/10500) failed");
@@ -472,11 +641,11 @@ int main(void)
     kill_helper(h10400);
     kill_helper(h10500);
 
-    printf("[7/8] Unloading khush via delete_module\n");
+    printf("[8/9] Unloading khush via delete_module\n");
     if (syscall(SYS_delete_module, "khush", 0) != 0)
         fail_msg("delete_module(khush): %s", strerror(errno));
 
-    printf("[8/8] Verifying teardown after unload\n");
+    printf("[9/9] Verifying teardown after unload\n");
     if (run_ctl(out, sizeof(out), "status", NULL) == 0)
         fail_msg("status still succeeded after unload");
     if (run_as_uid(10200, probe_post_unload_child) != 0)
@@ -487,12 +656,16 @@ int main(void)
     return 0;
 }
 EOF
-"$CROSS_CC" -O2 -static -Wall -Wextra -Werror "$WORKDIR/smoke_init.c" -o "$WORKDIR/init"
+"$CROSS_CC" -O2 -static -Wall -Wextra -Werror \
+    -DKHUSH_EXPECT_VER="\"$CORE_VER\"" \
+    -DKHUSH_EXPECT_DEBUG="$EXPECT_DEBUG" \
+    "$WORKDIR/smoke_init.c" -o "$WORKDIR/init"
 
 ROOTFS="$WORKDIR/rootfs"
-mkdir -p "$ROOTFS/bin" "$ROOTFS/dev" "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/tmp" \
+mkdir -p "$ROOTFS/bin" "$ROOTFS/dev" "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/tmp/bench_dir" \
          "$ROOTFS/data/adb/khush" \
          "$ROOTFS/data/data/com.khush.hidden" \
+         "$ROOTFS/data/data/com.khush.hidden_0700" \
          "$ROOTFS/data/data/com.khush.visible" \
          "$ROOTFS/data/data/com.khush.system" \
          "$ROOTFS/data/data/com.khush.other" \
@@ -507,12 +680,18 @@ chmod 0755 "$ROOTFS/init" "$ROOTFS/bin/khush-ctl"
 chmod 0644 "$ROOTFS/khush.ko"
 
 echo "hidden"   > "$ROOTFS/data/data/com.khush.hidden/probe.txt"
+echo "secret"   > "$ROOTFS/data/data/com.khush.hidden_0700/secret"
+ln -s "/data/data/com.khush.hidden/probe.txt" "$ROOTFS/tmp/link_to_hidden"
+ln -s "/data/data/com.khush.visible/probe.txt" "$ROOTFS/data/data/com.khush.hidden/link"
 echo "visible"  > "$ROOTFS/data/data/com.khush.visible/probe.txt"
 echo "system"   > "$ROOTFS/data/data/com.khush.system/probe.txt"
 echo "other"    > "$ROOTFS/data/data/com.khush.other/probe.txt"
 echo "honeypot" > "$ROOTFS/data/data/com.khush.watcher/cache/com.khush.hidden"
 echo "ino_sec"  > "$ROOTFS/tmp/khush_ino_target"
 echo "iso_sec"  > "$ROOTFS/tmp/khush_iso_ino"
+for i in $(seq -w 1 64); do
+    : > "$ROOTFS/tmp/bench_dir/f_${i}"
+done
 
 INITRAMFS="$WORKDIR/initramfs.cpio.gz"
 (cd "$ROOTFS" && find . -print0 | cpio --null -ov -R 0:0 --format=newc 2>/dev/null | gzip -1 > "$INITRAMFS")

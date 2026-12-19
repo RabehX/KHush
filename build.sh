@@ -138,7 +138,7 @@ fi
 CLI_PHDRS="$("$NDK_BIN/llvm-readelf" -l "$ROOT/cli/khush-ctl")"
 grep -q "0x4000" <<< "$CLI_PHDRS"
 
-gcc -O2 $TEST_CFLAGS -Wall -Wextra -Werror -I"$ROOT/core" \
+gcc -O2 $TEST_CFLAGS -pthread -Wall -Wextra -Werror -I"$ROOT/core" \
     "$ROOT/tests/test_khush.c" \
     "$ROOT/core/policy.c" "$ROOT/core/binder.c" "$ROOT/core/ctl.c" \
     -o "$OUT_DIR/test_khush"

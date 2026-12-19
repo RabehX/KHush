@@ -47,6 +47,45 @@ is_loaded() {
     return 1
 }
 
+WANT_PROP_VER="$(awk -F= '$1=="version"{print $2; exit}' "$MODDIR/module.prop" 2>/dev/null | tr -d '\r')"
+WANT_DEBUG=0
+case "$WANT_PROP_VER" in
+    *-debug) WANT_DEBUG=1 ;;
+esac
+WANT_CORE_VER="${WANT_PROP_VER#v}"
+WANT_CORE_VER="${WANT_CORE_VER%-debug}"
+
+if is_loaded; then
+    CUR_ST="$("$CTL" status 2>/dev/null || true)"
+    GOT_DEBUG=0
+    case " $CUR_ST " in
+        *" debug=1 "*) GOT_DEBUG=1 ;;
+    esac
+    MISMATCH=0
+    [ "$GOT_DEBUG" -ne "$WANT_DEBUG" ] && MISMATCH=1
+    if [ -n "$WANT_CORE_VER" ]; then
+        case " $CUR_ST " in
+            *" ver=${WANT_CORE_VER} "*) ;;
+            *) MISMATCH=1 ;;
+        esac
+    fi
+    if [ "$MISMATCH" -eq 1 ]; then
+        echo "loaded kernel module mismatches package ($WANT_PROP_VER); reloading" >> "$LOG"
+        case " $CUR_ST " in
+            *" backend=lkm "*)
+                if rmmod khush >> "$LOG" 2>&1; then
+                    LOADED=0
+                else
+                    echo "warning: rmmod failed; full reboot required to switch kernel module build" >> "$LOG"
+                fi
+                ;;
+            *)
+                echo "warning: full reboot required to switch kernel backend build" >> "$LOG"
+                ;;
+        esac
+    fi
+fi
+
 TRIED=""
 try_load_ko() {
     KO="$1"

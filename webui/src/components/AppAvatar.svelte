@@ -48,6 +48,7 @@
       width="44"
       height="44"
       alt=""
+      loading="lazy"
       decoding="async"
       onload={handleLoad}
       onerror={() => (failed = true)}

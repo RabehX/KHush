@@ -49,7 +49,7 @@
   );
   const isDebug = $derived(store.kv.debug === "1");
   const pageSubtitle = $derived(
-    tab === "settings" ? `v${store.kv.ver || "0.1"}${isDebug ? " (Debug)" : ""}` : ""
+    tab === "settings" ? `v${store.kv.ver || "0.2-beta.1"}${isDebug ? " (Debug)" : ""}` : ""
   );
   const addLabel = $derived(tab === "folders" ? t("label.add_folder") : t("label.add_app"));
 

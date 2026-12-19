@@ -75,22 +75,26 @@ jobs:
                 "$KDIR/vmlinux" "/work/out/Image-${KMI}"
             '
 
-      - name: QEMU boot smoke test
+      - name: QEMU boot smoke test (release + debug)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
-          ./tests/qemu_smoke.sh \
+          KHUSH_SMOKE_DEBUG=0 ./tests/qemu_smoke.sh \
             "out/Image-${{ matrix.kmi }}" \
             "out/release/khush-${{ matrix.kmi }}.ko" \
-            "out/qemu-${{ matrix.kmi }}.log"
+            "out/qemu-${{ matrix.kmi }}-release.log"
+          KHUSH_SMOKE_DEBUG=1 ./tests/qemu_smoke.sh \
+            "out/Image-${{ matrix.kmi }}" \
+            "out/debug/khush-${{ matrix.kmi }}.ko" \
+            "out/qemu-${{ matrix.kmi }}-debug.log"
 
       - name: Upload QEMU log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: qemu-log-${{ matrix.kmi }}
-          path: out/qemu-${{ matrix.kmi }}.log
+          path: out/qemu-${{ matrix.kmi }}-*.log
           if-no-files-found: ignore
 
       - name: Upload ${{ matrix.kmi }} release module

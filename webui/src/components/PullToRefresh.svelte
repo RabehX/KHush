@@ -16,6 +16,7 @@
   let hostEl = $state(null);
 
   let tracking = false;
+  let moveAttached = false;
   let startX = 0;
   let startY = 0;
 
@@ -26,7 +27,15 @@
 
   const scrollTopNow = () => window.scrollY || document.documentElement.scrollTop || 0;
 
+  function detachMove() {
+    if (moveAttached && hostEl) {
+      hostEl.removeEventListener("touchmove", handleTouchMove);
+      moveAttached = false;
+    }
+  }
+
   function handleTouchStart(e) {
+    detachMove();
     if (disabled || refreshing || e.touches.length !== 1 || scrollTopNow() > 2) {
       tracking = false;
       return;
@@ -41,6 +50,10 @@
     tracking = true;
     crossedThreshold = false;
     pulling = false;
+    if (hostEl) {
+      hostEl.addEventListener("touchmove", handleTouchMove, { passive: false });
+      moveAttached = true;
+    }
   }
 
   function handleTouchMove(e) {
@@ -48,9 +61,16 @@
     const t = e.touches[0];
     const dy = t.clientY - startY;
     if (!pulling) {
-      if (dy <= 6) return;
+      if (dy <= 6) {
+        if (dy < -4) {
+          tracking = false;
+          detachMove();
+        }
+        return;
+      }
       if (Math.abs(t.clientX - startX) > dy * 1.1 || scrollTopNow() > 2) {
         tracking = false;
+        detachMove();
         return;
       }
       pulling = true;
@@ -71,6 +91,7 @@
   }
 
   async function handleTouchEnd() {
+    detachMove();
     if (!tracking) return;
     tracking = false;
     const go = pulling && pullY >= THRESHOLD;
@@ -93,12 +114,11 @@
     const el = hostEl;
     if (!el) return;
     el.addEventListener("touchstart", handleTouchStart, { passive: true });
-    el.addEventListener("touchmove", handleTouchMove, { passive: false });
     el.addEventListener("touchend", handleTouchEnd, { passive: true });
     el.addEventListener("touchcancel", handleTouchEnd, { passive: true });
     return () => {
+      detachMove();
       el.removeEventListener("touchstart", handleTouchStart);
-      el.removeEventListener("touchmove", handleTouchMove);
       el.removeEventListener("touchend", handleTouchEnd);
       el.removeEventListener("touchcancel", handleTouchEnd);
     };

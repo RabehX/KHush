@@ -10,6 +10,7 @@
 #include <linux/sched.h>
 #include <linux/cred.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/workqueue.h>
 #ifndef __nocfi
 #define __nocfi
@@ -33,6 +34,7 @@
 
 #define ENOENT_VAL        2
 #define ESRCH_VAL         3
+#define KHUSH_AT_FDCWD    (-100)
 #define KHUSH_PRCTL_MAGIC 0x4B485331U
 
 #ifndef KHUSH_VERMAGIC
@@ -111,6 +113,8 @@ static std_copy_from_user_t        g_fn_cfu_std;
 static std_copy_to_user_t          g_fn_ctu_std;
 static strncpy_from_user_nofault_t g_fn_scfu;
 static khush_d_path_fn_t           g_fn_d_path;
+static khush_fget_fn_t             g_fn_fget;
+static khush_fput_fn_t             g_fn_fput;
 static binder_copy_to_t            g_fn_binder_copy_to;
 static struct khush_ro_writer      g_ro;
 static struct khush_vfs_calib      g_calib;
@@ -120,8 +124,6 @@ static int                         g_syscall_wrapper;
 #ifndef KHUSH_KBUILD
 static sys_getuid_t                g_fn_getuid;
 static sys_gettid_t                g_fn_gettid;
-static khush_fget_fn_t             g_fn_fget;
-static khush_fput_fn_t             g_fn_fput;
 
 struct khush_task_calib {
     int ready;
@@ -144,7 +146,7 @@ struct khush_dyn_probe {
     uint32_t             gate_bit;
     uint8_t              armed;
 };
-static struct khush_dyn_probe g_dyn_probes[16];
+static struct khush_dyn_probe g_dyn_probes[24];
 static int                    g_dyn_count;
 
 static KHUSH_NOCFI int call_kp_ctrl(kprobe_ctrl_fn_t fn, struct khush_kprobe *kp)
@@ -169,7 +171,7 @@ static void khush_probe_sync_work(struct work_struct *w)
                 if (call_kp_ctrl(g_fn_disable_kp, g_dyn_probes[i].kp) == 0)
                     g_dyn_probes[i].armed = 0;
             }
-            if (g_dyn_probes[i].armed) armed_mask |= g_dyn_probes[i].gate_bit;
+            if (g_dyn_probes[i].armed) armed_mask |= (want & g_dyn_probes[i].gate_bit);
         }
         __atomic_store_n(&g_khush.probes_armed, armed_mask, __ATOMIC_RELEASE);
         __atomic_store_n(&g_probe_done_gen, gen, __ATOMIC_RELEASE);
@@ -357,8 +359,10 @@ struct copy_ctx {
     uint64_t bytes;
 };
 
-struct cwalk_ctx {
-    uint64_t nd_ptr;
+struct getdents_ctx {
+    uint64_t ubuf;
+    uint64_t self_key;
+    uint32_t fd;
     uint32_t uid;
     uint32_t wflags;
 };
@@ -451,73 +455,183 @@ static int ioctl_ret(struct khush_kretprobe_instance *ri, struct khush_pt_regs *
     return 0;
 }
 
-static int iterdir_entry(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
+static __attribute__((__noinline__)) int
+resolve_fd_or_cwd_dir(int dfd, char *dbuf, size_t dbuf_cap, char **res_out)
+{
+    *res_out = NULL;
+    if (!g_fn_d_path || !g_ro.cfk || !g_calib.ready) return 0;
+
+    if (dfd == KHUSH_AT_FDCWD) {
+#ifdef KHUSH_KBUILD
+        struct fs_struct *fs = NULL;
+        if (khush_ro_call_cfk(g_ro.cfk, &fs, &current->fs, sizeof(fs)) != 0 ||
+            !khush_is_valid_kptr((uint64_t)(uintptr_t)fs))
+            return 0;
+        struct path pwd;
+        if (khush_ro_call_cfk(g_ro.cfk, &pwd, &fs->pwd, sizeof(pwd)) != 0 ||
+            !khush_is_valid_kptr((uint64_t)(uintptr_t)pwd.mnt) ||
+            !khush_is_valid_kptr((uint64_t)(uintptr_t)pwd.dentry))
+            return 0;
+        char *r = khush_rt_call_d_path(g_fn_d_path, &pwd, dbuf, (int)dbuf_cap);
+        if (!r || khush_is_err_ptr(r) || r < dbuf || r >= dbuf + dbuf_cap) return 0;
+        *res_out = r;
+        return 1;
+#else
+        (void)dbuf; (void)dbuf_cap;
+        return 0;
+#endif
+    }
+
+    if (dfd < 0 || !g_fn_fget || !g_fn_fput) return 0;
+    void *f = khush_rt_call_fget(g_fn_fget, (unsigned int)dfd);
+    if (!f) return 0;
+    uint64_t fptr = (uint64_t)(uintptr_t)f;
+    uint64_t paddr = fptr + (uint64_t)g_calib.off_file_path;
+    uint64_t pair[2];
+    int ok = 0;
+    if (khush_ro_call_cfk(g_ro.cfk, pair, (const void *)(uintptr_t)paddr, sizeof(pair)) == 0 &&
+        khush_is_valid_kptr(pair[0]) && khush_is_valid_kptr(pair[1])) {
+        char *r = khush_rt_call_d_path(g_fn_d_path, (const void *)(uintptr_t)paddr,
+                                       dbuf, (int)dbuf_cap);
+        if (r && !khush_is_err_ptr(r) && r >= dbuf && r < dbuf + dbuf_cap) {
+            *res_out = r;
+            ok = 1;
+        }
+    }
+    khush_rt_call_fput(g_fn_fput, f);
+    return ok;
+}
+
+static __attribute__((__noinline__)) int
+vfs_sys_check_watched(uint32_t uid, int dfd, const void *upath)
+{
+    uint32_t wflags = khush_get_watch_flags(uid);
+    if ((wflags & KHUSH_FLAG_VFS_STAT) == 0U) return 0;
+
+    char ubuf[256];
+    long n = read_ustr_cmd(ubuf, sizeof(ubuf), upath);
+    if (n <= 1) return 0;
+    ubuf[sizeof(ubuf) - 1] = '\0';
+
+    if (ubuf[0] == '/') {
+        if (khush_match_resolved_path_for(uid, wflags, ubuf)) {
+            __sync_fetch_and_add(&g_khush.stats.vfs_filtered, 1);
+            KHUSH_TRACE(KHUSH_TEV_VFS, KHUSH_TACT_HIDE, uid, wflags, 0U, ubuf, 0U);
+            return 1;
+        }
+        return 0;
+    }
+
+    char dbuf[256];
+    char *dir = NULL;
+    if (!resolve_fd_or_cwd_dir(dfd, dbuf, sizeof(dbuf), &dir) || !dir || dir[0] != '/')
+        return 0;
+
+    char full[512];
+    size_t dlen = khush_strlen(dir);
+    size_t ulen = khush_strlen(ubuf);
+    if (dlen + 1U + ulen >= sizeof(full)) return 0;
+    khush_memcpy(full, dir, dlen);
+    size_t pos = dlen;
+    if (pos == 0U || full[pos - 1U] != '/') full[pos++] = '/';
+    khush_memcpy(full + pos, ubuf, ulen);
+    full[pos + ulen] = '\0';
+
+    if (khush_match_resolved_path_for(uid, wflags, full)) {
+        __sync_fetch_and_add(&g_khush.stats.vfs_filtered, 1);
+        KHUSH_TRACE(KHUSH_TEV_VFS, KHUSH_TACT_HIDE, uid, wflags, 1U, full, 0U);
+        return 1;
+    }
+    return 0;
+}
+
+static int vfs_sys_path_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
+{
+    (void)kp;
+    if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_PATH), 1)) return 0;
+    uint32_t uid = cur_uid();
+    if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return 0;
+    const struct khush_pt_regs *uregs = syscall_arg_regs(regs);
+    if (!uregs || !uregs->regs[1]) return 0;
+    if (vfs_sys_check_watched(uid, (int)(long)uregs->regs[0], (const void *)uregs->regs[1]))
+        return kprobe_skip(regs, -ENOENT_VAL);
+    return 0;
+}
+
+static int vfs_path_ino_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
+{
+    (void)kp;
+    if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO), 1)) return 0;
+    uint32_t uid = cur_uid();
+    if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return 0;
+    uint32_t wflags = khush_get_watch_flags(uid);
+    if ((wflags & KHUSH_FLAG_VFS_STAT) == 0U) return 0;
+    if (khush_rt_path_match(uid, wflags, regs->regs[0], &g_calib, g_ro.cfk, g_fn_d_path))
+        return kprobe_skip(regs, -ENOENT_VAL);
+    return 0;
+}
+
+static int getdents_entry(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
 {
     if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_DENTS), 1)) return 1;
     uint32_t uid = cur_uid();
     if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return 1;
-    uint32_t tid = cur_tid();
-    if (!khush_rt_iterdir_enter(uid, tid, regs->regs[0], &g_calib, g_ro.cfk, g_fn_d_path))
-        return 1;
-    khush_memcpy(ri->data, &tid, sizeof(tid));
-    return 0;
-}
+    uint64_t self_key = 0ULL;
+    uint32_t wflags = khush_get_watch_info(uid, &self_key);
+    if ((wflags & KHUSH_FLAG_VFS_DENTS) == 0U) return 1;
+    const struct khush_pt_regs *uregs = syscall_arg_regs(regs);
+    if (!uregs || !uregs->regs[1]) return 1;
 
-static int iterdir_ret(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
-{
-    (void)regs;
-    uint32_t tid = 0;
-    khush_memcpy(&tid, ri->data, sizeof(tid));
-    khush_tid_clear_dir_scope(tid);
-    return 0;
-}
-
-static int filldir64_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
-{
-    (void)kp;
-    if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_DENTS) || !khush_has_active_dir_scopes(), 1))
-        return 0;
-    uint32_t uid = cur_uid();
-    if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return 0;
-    if (khush_rt_filldir_match(uid, cur_tid(), regs->regs[1], (int)(long)regs->regs[2],
-                               regs->regs[4], g_ro.cfk))
-        return kprobe_skip(regs, (long)g_kver.filldir_cont_ret);
-    return 0;
-}
-
-static int cwalk_entry(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
-{
-    if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_PATH), 1)) return 1;
-    uint32_t uid = cur_uid();
-    if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return 1;
-    uint32_t wflags = khush_get_watch_flags(uid);
-    if ((wflags & KHUSH_FLAG_VFS_STAT) == 0U) return 1;
-    uint64_t nd_ptr = regs->regs[0];
-    if (!khush_is_valid_kptr(nd_ptr)) return 1;
-
-    struct cwalk_ctx c = { nd_ptr, uid, wflags };
+    struct getdents_ctx c;
+    c.ubuf     = uregs->regs[1];
+    c.self_key = self_key;
+    c.fd       = (uint32_t)uregs->regs[0];
+    c.uid      = uid;
+    c.wflags   = wflags;
     khush_memcpy(ri->data, &c, sizeof(c));
     return 0;
 }
 
-static int cwalk_ret(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
+static __attribute__((__noinline__)) void
+getdents_filter_ret(const struct getdents_ctx *c, struct khush_pt_regs *regs, long nread)
 {
-    if ((long)regs->regs[0] != 0) return 0;
-    struct cwalk_ctx c;
-    khush_memcpy(&c, ri->data, sizeof(c));
-    if (khush_rt_cwalk_match(c.uid, c.wflags, c.nd_ptr, g_ro.cfk, g_fn_d_path))
-        regs->regs[0] = (uint64_t)(long)(-ENOENT_VAL);
-    return 0;
+    if (!g_calib.ready || !g_fn_fget || !g_fn_fput || !g_fn_d_path || !g_ro.cfk) return;
+    void *f = khush_rt_call_fget(g_fn_fget, c->fd);
+    if (!f) return;
+
+    uint64_t fptr = (uint64_t)(uintptr_t)f;
+    uint64_t paddr = fptr + (uint64_t)g_calib.off_file_path;
+    uint64_t pair[2];
+    char dbuf[256];
+    char *dir = NULL;
+    uint32_t dir_dev = 0;
+
+    if (khush_ro_call_cfk(g_ro.cfk, pair, (const void *)(uintptr_t)paddr, sizeof(pair)) == 0 &&
+        khush_is_valid_kptr(pair[0]) && khush_is_valid_kptr(pair[1])) {
+        char *r = khush_rt_call_d_path(g_fn_d_path, (const void *)(uintptr_t)paddr,
+                                       dbuf, (int)sizeof(dbuf));
+        if (r && !khush_is_err_ptr(r) && r >= dbuf && r < dbuf + sizeof(dbuf)) {
+            dir = r;
+            (void)khush_read_file_dev(&g_calib, g_ro.cfk, fptr, &dir_dev);
+        }
+    }
+    khush_rt_call_fput(g_fn_fput, f);
+
+    if (!dir) return;
+    size_t new_len = (size_t)nread;
+    if (khush_filter_dirents_user(c->uid, c->wflags, c->self_key, dir, dir_dev,
+                                  (void *)(uintptr_t)c->ubuf, (size_t)nread, &new_len)) {
+        regs->regs[0] = (uint64_t)new_len;
+    }
 }
 
-static int ino_perm_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
+static int getdents_ret(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
 {
-    (void)kp;
-    if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_INO), 1)) return 0;
-    uint32_t uid = cur_uid();
-    if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return 0;
-    if (khush_rt_inoperm_match(uid, regs->regs[0], regs->regs[1], &g_calib, &g_kver, g_ro.cfk))
-        return kprobe_skip(regs, -ENOENT_VAL);
+    long nread = (long)regs->regs[0];
+    if (nread <= 0) return 0;
+    struct getdents_ctx c;
+    khush_memcpy(&c, ri->data, sizeof(c));
+    getdents_filter_ret(&c, regs, nread);
     return 0;
 }
 
@@ -626,16 +740,11 @@ static __attribute__((__noinline__)) long run_calib_task(const char *argstr)
 }
 #endif
 
-static int prctl_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
+static long handle_ctl_cmd(const void *cmd_u, void *out_u, int out_len)
 {
-    (void)kp;
-    const struct khush_pt_regs *uregs = syscall_arg_regs(regs);
-    if (!uregs || (uint32_t)uregs->regs[0] != KHUSH_PRCTL_MAGIC) return 0;
-    if (cur_uid() != 0U) return 0;
-
     char cmd[256];
-    long n = read_ustr_cmd(cmd, sizeof(cmd), (const void *)uregs->regs[1]);
-    if (n <= 1) return kprobe_skip(regs, -1);
+    long n = read_ustr_cmd(cmd, sizeof(cmd), cmd_u);
+    if (n <= 1) return -1;
     cmd[sizeof(cmd) - 1] = '\0';
 
     char reply[512];
@@ -663,8 +772,6 @@ static int prctl_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
         rc = khush_ctl_exec(cmd, reply, sizeof(reply));
     }
 
-    void *out_u = (void *)uregs->regs[2];
-    int out_len = (int)(long)uregs->regs[3];
     if (out_u && out_len > 1 && reply[0]) {
         size_t rlen = khush_strlen(reply);
         if (rlen >= (size_t)out_len) {
@@ -673,13 +780,51 @@ static int prctl_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
         }
         (void)khush_os_copy_to_user(out_u, reply, rlen + 1);
     }
+    return rc;
+}
+
+static int reboot_ctl_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
+{
+    (void)kp;
+    const struct khush_pt_regs *uregs = syscall_arg_regs(regs);
+    if (!uregs ||
+        (uint32_t)uregs->regs[0] != KHUSH_CTL_MAGIC1 ||
+        (uint32_t)uregs->regs[1] != KHUSH_CTL_MAGIC2)
+        return 0;
+    if (cur_uid() != 0U) return 0;
+
+    struct khush_ctl_req req;
+    if (!uregs->regs[3] ||
+        khush_os_copy_from_user(&req, (const void *)uregs->regs[3], sizeof(req)) != 0)
+        return kprobe_skip(regs, -1);
+
+    long rc = handle_ctl_cmd((const void *)(uintptr_t)req.cmd_ptr,
+                             (void *)(uintptr_t)req.out_ptr,
+                             (int)req.out_len);
     return kprobe_skip(regs, rc);
 }
 
+static int prctl_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
+{
+    (void)kp;
+    const struct khush_pt_regs *uregs = syscall_arg_regs(regs);
+    if (!uregs || (uint32_t)uregs->regs[0] != KHUSH_PRCTL_MAGIC) return 0;
+    if (cur_uid() != 0U) return 0;
+    long rc = handle_ctl_cmd((const void *)uregs->regs[1],
+                             (void *)uregs->regs[2],
+                             (int)(long)uregs->regs[3]);
+    return kprobe_skip(regs, rc);
+}
+
+#define KHUSH_VFS_SYS_COUNT 7
+
 static struct khush_kretprobe g_btx_rp, g_bcopy_rp, g_bioctl_rp, g_rbioctl_rp;
-static struct khush_kretprobe g_cwalk_rp, g_iterdir_rp;
-static struct khush_kprobe    g_inoperm_kp, g_filldir_kp, g_prio_kps[4], g_writev_kp, g_prctl_kp;
-static int g_prctl_ok, g_bioctl_ok, g_rbioctl_ok;
+static struct khush_kretprobe g_getdents_rp;
+static struct khush_kprobe    g_vfs_sys_kps[KHUSH_VFS_SYS_COUNT];
+static struct khush_kprobe    g_vfs_getattr_kp, g_vfs_open_kp;
+static struct khush_kprobe    g_prio_kps[4], g_writev_kp, g_ctl_kp;
+static int g_ctl_ok, g_bioctl_ok, g_rbioctl_ok;
+static int g_vfs_sys_mask, g_vfs_getattr_ok, g_vfs_open_ok, g_getdents_ok;
 
 static int reg_kp(struct khush_kprobe *kp, const char *sym,
                   int (*pre)(struct khush_kprobe *, struct khush_pt_regs *), int start_disabled)
@@ -716,7 +861,7 @@ static int reg_rp(struct khush_kretprobe *rp, const char *sym,
 
 static void lkm_unregister_all(void)
 {
-    if (g_prctl_ok) { unregister_kprobe(&g_prctl_kp); g_prctl_ok = 0; }
+    if (g_ctl_ok) { unregister_kprobe(&g_ctl_kp); g_ctl_ok = 0; }
     khush_policy_set_enabled(0);
 #ifdef KHUSH_KBUILD
     __atomic_store_n(&g_lkm_exiting, 1, __ATOMIC_RELEASE);
@@ -734,14 +879,15 @@ static void lkm_unregister_all(void)
     if (g_rbioctl_ok) { unregister_kretprobe(&g_rbioctl_rp); g_rbioctl_ok = 0; }
     g_khush.binder_active = 0;
 
-    if (g_khush.dents_active & (1 << 0)) {
-        unregister_kprobe(&g_filldir_kp);
-        unregister_kretprobe(&g_iterdir_rp);
-    }
+    if (g_getdents_ok) { unregister_kretprobe(&g_getdents_rp); g_getdents_ok = 0; }
     g_khush.dents_active = 0;
 
-    if (g_khush.vfs_mode & (1 << 0)) unregister_kretprobe(&g_cwalk_rp);
-    if (g_khush.vfs_mode & (1 << 1)) unregister_kprobe(&g_inoperm_kp);
+    for (int i = 0; i < KHUSH_VFS_SYS_COUNT; i++) {
+        if (g_vfs_sys_mask & (1 << i)) unregister_kprobe(&g_vfs_sys_kps[i]);
+    }
+    g_vfs_sys_mask = 0;
+    if (g_vfs_getattr_ok) { unregister_kprobe(&g_vfs_getattr_kp); g_vfs_getattr_ok = 0; }
+    if (g_vfs_open_ok)    { unregister_kprobe(&g_vfs_open_kp);    g_vfs_open_ok = 0; }
     g_khush.vfs_mode = 0;
 
     for (int i = 0; i < 4; i++) {
@@ -772,14 +918,16 @@ int init_module(void)
     khush_bzero(&g_calib, sizeof(g_calib));
     khush_bzero(&g_kver, sizeof(g_kver));
 #ifdef KHUSH_KBUILD
-    g_calib.off_file_path  = (int)offsetof(struct file, f_path);
-    g_calib.off_file_inode = (int)offsetof(struct file, f_inode);
-    g_calib.off_inode_ino  = (int)offsetof(struct inode, i_ino);
-    g_calib.off_inode_sb   = (int)offsetof(struct inode, i_sb);
-    g_calib.off_sb_dev     = (int)offsetof(struct super_block, s_dev);
-    g_calib.ready          = 1;
-    g_khush.ino_calib_ok   = 1;
-    g_khush.task_calib_ok  = 1;
+    g_calib.off_file_path    = (int)offsetof(struct file, f_path);
+    g_calib.off_file_inode   = (int)offsetof(struct file, f_inode);
+    g_calib.off_dentry_inode = (int)offsetof(struct dentry, d_inode);
+    g_calib.off_inode_ino    = (int)offsetof(struct inode, i_ino);
+    g_calib.off_inode_gen    = (int)offsetof(struct inode, i_generation);
+    g_calib.off_inode_sb     = (int)offsetof(struct inode, i_sb);
+    g_calib.off_sb_dev       = (int)offsetof(struct super_block, s_dev);
+    g_calib.ready            = 1;
+    g_khush.ino_calib_ok     = 1;
+    g_khush.task_calib_ok    = 1;
     g_kver.filldir_cont_ret  = (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)) ? 1ULL : 0ULL;
     g_kver.inode_perm_has_ns = (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)) ? 1 : 0;
     g_kver.kver_68           = (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)) ? 1 : 0;
@@ -789,9 +937,12 @@ int init_module(void)
     g_probe_want_gen = 0;
     g_probe_done_gen = 0;
 #else
+    g_calib.off_dentry_inode = -1;
+    g_calib.off_inode_gen    = -1;
     khush_bzero(&g_tcalib, sizeof(g_tcalib));
 #endif
-    g_prctl_ok = g_bioctl_ok = g_rbioctl_ok = 0;
+    g_ctl_ok = g_bioctl_ok = g_rbioctl_ok = 0;
+    g_vfs_sys_mask = g_vfs_getattr_ok = g_vfs_open_ok = g_getdents_ok = 0;
 
     struct khush_kprobe kp;
     khush_bzero(&kp, sizeof(kp));
@@ -803,6 +954,7 @@ int init_module(void)
     static const char *const cfu_syms[]  = { "copy_from_user_nofault", "probe_user_read" };
     static const char *const ctu_syms[]  = { "copy_to_user_nofault",   "probe_user_write" };
     static const char *const scfu_syms[] = { "strncpy_from_user_nofault", "strncpy_from_unsafe_user" };
+    static const char *const fget_syms[] = { "fget_raw", "fget" };
     g_fn_cfu     = (copy_from_user_nofault_t)khush_lookup_first(lookup, cfu_syms, 2);
     g_fn_ctu     = (copy_to_user_nofault_t)khush_lookup_first(lookup, ctu_syms, 2);
     g_fn_cfu_std = (std_copy_from_user_t)khush_rt_call_lookup(lookup, "_copy_from_user");
@@ -810,16 +962,16 @@ int init_module(void)
     g_fn_scfu    = (strncpy_from_user_nofault_t)khush_lookup_first(lookup, scfu_syms, 2);
     if ((!g_fn_cfu && !g_fn_cfu_std) || (!g_fn_ctu && !g_fn_ctu_std)) return -1;
 
+    g_fn_fget = (khush_fget_fn_t)khush_lookup_first(lookup, fget_syms, 2);
+    g_fn_fput = (khush_fput_fn_t)khush_rt_call_lookup(lookup, "fput");
+
 #ifndef KHUSH_KBUILD
     static const char *const uid_syms[]  = { "__arm64_sys_getuid", "sys_getuid" };
     static const char *const tid_syms[]  = { "__arm64_sys_gettid", "__arm64_sys_getpid",
                                              "sys_gettid", "sys_getpid" };
-    static const char *const fget_syms[] = { "fget_raw", "fget" };
     g_fn_getuid = (sys_getuid_t)khush_lookup_first(lookup, uid_syms, 2);
     g_fn_gettid = (sys_gettid_t)khush_lookup_first(lookup, tid_syms, 4);
     if (!g_fn_getuid || !g_fn_gettid) return -1;
-    g_fn_fget   = (khush_fget_fn_t)khush_lookup_first(lookup, fget_syms, 2);
-    g_fn_fput   = (khush_fput_fn_t)khush_rt_call_lookup(lookup, "fput");
 #else
     g_fn_enable_kp  = (kprobe_ctrl_fn_t)khush_rt_call_lookup(lookup, "enable_kprobe");
     g_fn_disable_kp = (kprobe_ctrl_fn_t)khush_rt_call_lookup(lookup, "disable_kprobe");
@@ -832,7 +984,8 @@ int init_module(void)
     khush_ro_init_common(&g_ro, lookup);
     khush_detect_kver_common(&g_kver, &g_ro, lookup);
 
-    g_syscall_wrapper = (khush_rt_call_lookup(lookup, "__arm64_sys_prctl") != 0UL) ? 1 : 0;
+    g_syscall_wrapper = (khush_rt_call_lookup(lookup, "__arm64_sys_reboot") != 0UL ||
+                         khush_rt_call_lookup(lookup, "__arm64_sys_prctl") != 0UL) ? 1 : 0;
 
 #ifdef KHUSH_KBUILD
     int dis = g_dyn_enabled;
@@ -877,39 +1030,62 @@ int init_module(void)
     g_khush.binder_active = bmask;
     if (bmask) reg_gates |= KHUSH_GATE_BINDER;
 
+    static const struct {
+        const char *wrap_sym;
+        const char *raw_sym;
+    } vfs_sys_defs[KHUSH_VFS_SYS_COUNT] = {
+        { "__arm64_sys_newfstatat",  "sys_newfstatat"  },
+        { "__arm64_sys_statx",       "sys_statx"       },
+        { "__arm64_sys_openat",      "sys_openat"      },
+        { "__arm64_sys_openat2",     "sys_openat2"     },
+        { "__arm64_sys_faccessat",   "sys_faccessat"   },
+        { "__arm64_sys_faccessat2",  "sys_faccessat2"  },
+        { "__arm64_sys_readlinkat",  "sys_readlinkat"  },
+    };
     int vmode = 0;
-    if (g_fn_d_path && g_ro.cfk &&
-        reg_rp(&g_cwalk_rp, "complete_walk", cwalk_entry, cwalk_ret,
-               sizeof(struct cwalk_ctx), dis) == 0) {
+    for (int i = 0; i < KHUSH_VFS_SYS_COUNT; i++) {
+        const char *sym = g_syscall_wrapper ? vfs_sys_defs[i].wrap_sym : vfs_sys_defs[i].raw_sym;
+        if (reg_kp(&g_vfs_sys_kps[i], sym, vfs_sys_path_pre, dis) == 0) {
+            g_vfs_sys_mask |= (1 << i);
+#ifdef KHUSH_KBUILD
+            dyn_track_probe(&g_vfs_sys_kps[i], KHUSH_GATE_VFS_PATH);
+#endif
+        }
+    }
+    if (g_vfs_sys_mask) {
         vmode |= (1 << 0);
         reg_gates |= KHUSH_GATE_VFS_PATH;
-#ifdef KHUSH_KBUILD
-        dyn_track_probe(&g_cwalk_rp.kp, KHUSH_GATE_VFS_PATH);
-#endif
     }
-    if (g_ro.cfk && reg_kp(&g_inoperm_kp, "inode_permission", ino_perm_pre, dis) == 0) {
-        vmode |= (1 << 1);
-        reg_gates |= KHUSH_GATE_VFS_INO;
+    if (g_ro.cfk) {
+        if (reg_kp(&g_vfs_getattr_kp, "vfs_getattr", vfs_path_ino_pre, dis) == 0) {
+            g_vfs_getattr_ok = 1;
 #ifdef KHUSH_KBUILD
-        dyn_track_probe(&g_inoperm_kp, KHUSH_GATE_VFS_INO);
+            dyn_track_probe(&g_vfs_getattr_kp, KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO);
 #endif
+        }
+        if (reg_kp(&g_vfs_open_kp, "vfs_open", vfs_path_ino_pre, dis) == 0) {
+            g_vfs_open_ok = 1;
+#ifdef KHUSH_KBUILD
+            dyn_track_probe(&g_vfs_open_kp, KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO);
+#endif
+        }
+        if (g_vfs_getattr_ok || g_vfs_open_ok) {
+            vmode |= (1 << 1);
+            reg_gates |= KHUSH_GATE_VFS_INO;
+        }
     }
     g_khush.vfs_mode = vmode;
 
     int dmode = 0;
-    if (g_fn_d_path && g_ro.cfk &&
-        reg_rp(&g_iterdir_rp, "iterate_dir", iterdir_entry, iterdir_ret,
-               sizeof(uint32_t), dis) == 0) {
-        if (reg_kp(&g_filldir_kp, "filldir64", filldir64_pre, dis) == 0) {
-            dmode |= (1 << 0);
-            reg_gates |= KHUSH_GATE_VFS_DENTS;
+    if (g_fn_fget && g_fn_fput && g_fn_d_path && g_ro.cfk &&
+        reg_rp(&g_getdents_rp, g_syscall_wrapper ? "__arm64_sys_getdents64" : "sys_getdents64",
+               getdents_entry, getdents_ret, sizeof(struct getdents_ctx), dis) == 0) {
+        g_getdents_ok = 1;
+        dmode |= (1 << 0);
+        reg_gates |= KHUSH_GATE_VFS_DENTS;
 #ifdef KHUSH_KBUILD
-            dyn_track_probe(&g_iterdir_rp.kp, KHUSH_GATE_VFS_DENTS);
-            dyn_track_probe(&g_filldir_kp, KHUSH_GATE_VFS_DENTS);
+        dyn_track_probe(&g_getdents_rp.kp, KHUSH_GATE_VFS_DENTS);
 #endif
-        } else {
-            unregister_kretprobe(&g_iterdir_rp);
-        }
     }
     g_khush.dents_active = dmode;
 
@@ -951,15 +1127,19 @@ int init_module(void)
     }
     g_khush.probes_armed = dis ? 0U : reg_gates;
 
-    if (reg_kp(&g_prctl_kp, g_syscall_wrapper ? "__arm64_sys_prctl" : "sys_prctl",
-               prctl_pre, 0) != 0) {
-        if (!g_syscall_wrapper || reg_kp(&g_prctl_kp, "sys_prctl", prctl_pre, 0) != 0) {
-            lkm_unregister_all();
-            return -1;
+    if (reg_kp(&g_ctl_kp, g_syscall_wrapper ? "__arm64_sys_reboot" : "sys_reboot",
+               reboot_ctl_pre, 0) != 0) {
+        if (!g_syscall_wrapper || reg_kp(&g_ctl_kp, "sys_reboot", reboot_ctl_pre, 0) != 0) {
+            if (reg_kp(&g_ctl_kp, g_syscall_wrapper ? "__arm64_sys_prctl" : "sys_prctl",
+                       prctl_pre, 0) != 0) {
+                lkm_unregister_all();
+                return -1;
+            }
+        } else {
+            g_syscall_wrapper = 0;
         }
-        g_syscall_wrapper = 0;
     }
-    g_prctl_ok = 1;
+    g_ctl_ok = 1;
     KHUSH_TRACE(KHUSH_TEV_INIT, KHUSH_TACT_OK, 0U,
                 ((uint32_t)bmask << 16) | ((uint32_t)vmode << 8) | (uint32_t)dmode,
                 ((uint32_t)pmask << 8) | (uint32_t)g_khush.writev_active, "lkm", 3);

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,8 +17,16 @@
 static uint8_t  g_kbuf[8192];
 static uint32_t g_kbuf_size;
 
-unsigned long khush_os_lock(khush_lock_t *l) { (void)l; return 0; }
-void khush_os_unlock(khush_lock_t *l, unsigned long f) { (void)l; (void)f; }
+unsigned long khush_os_lock(khush_lock_t *l)
+{
+    while (__atomic_exchange_n(&l->raw, 1ULL, __ATOMIC_ACQUIRE) != 0ULL) sched_yield();
+    return 0;
+}
+void khush_os_unlock(khush_lock_t *l, unsigned long f)
+{
+    (void)f;
+    __atomic_store_n(&l->raw, 0ULL, __ATOMIC_RELEASE);
+}
 int khush_os_copy_from_user(void *dst, const void *uaddr, size_t n)
 {
     if (!dst || !uaddr || n == 0) return -1;
@@ -285,7 +295,7 @@ static void test_ctl_ino_filldir_and_dents(void)
     khush_tid_clear_dir_scope(9003);
 
     assert(khush_ctl_exec("status", out, sizeof(out)) == 0);
-    assert(strstr(out, "ver=0.1 backend=test") != NULL);
+    assert(strstr(out, "ver=" KHUSH_VERSION " backend=test") != NULL);
     assert(strstr(out, "gate=15") != NULL);
     printf("[PASS] ctl_ino_filldir_and_dents\n");
 }
@@ -901,6 +911,192 @@ static void test_debug_trace_ring(void)
     printf("[PASS] debug_trace_ring\n");
 }
 
+static size_t append_dirent64(uint8_t *buf, size_t pos, size_t cap,
+                              uint64_t ino, int64_t off, uint8_t type, const char *name)
+{
+    size_t nlen = strlen(name) + 1U;
+    size_t reclen = (offsetof(struct khush_linux_dirent64, d_name) + nlen + 7U) & ~7U;
+    assert(pos + reclen <= cap);
+    memset(buf + pos, 0, reclen);
+    uint16_t rl = (uint16_t)reclen;
+    memcpy(buf + pos, &ino, 8U);
+    memcpy(buf + pos + 8U, &off, 8U);
+    memcpy(buf + pos + 16U, &rl, 2U);
+    buf[pos + 18U] = type;
+    memcpy(buf + pos + 19U, name, nlen);
+    return pos + reclen;
+}
+
+static int dirent64_contains(const uint8_t *buf, size_t len, const char *target)
+{
+    size_t pos = 0;
+    while (pos + 20U <= len) {
+        uint16_t rl = 0;
+        memcpy(&rl, buf + pos + 16U, 2U);
+        assert(rl >= 20U && pos + rl <= len);
+        if (strcmp((const char *)(buf + pos + 19U), target) == 0) return 1;
+        pos += rl;
+    }
+    assert(pos == len);
+    return 0;
+}
+
+static void test_inode_generation(void)
+{
+    khush_policy_init();
+    khush_binder_state_init();
+    char out[256];
+
+    assert(khush_ctl_exec("tx_begin", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("watch 10200 11 com.watch.gen", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("ino 266338402 424242 0 0 777", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("ino 266338402 525252 0 0 0", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("tx_commit", out, sizeof(out)) == 0);
+
+    assert(khush_is_hidden_ino_gen_for(10200U, KHUSH_PROFILE_STANDARD, 266338402U, 424242ULL, 777U) == 1);
+    assert(khush_is_hidden_ino_gen_for(10200U, KHUSH_PROFILE_STANDARD, 266338402U, 424242ULL, 778U) == 0);
+    assert(khush_is_hidden_ino_gen_for(10200U, KHUSH_PROFILE_STANDARD, 266338402U, 424242ULL, 0U) == 1);
+    assert(khush_is_hidden_ino_gen_for(10200U, KHUSH_PROFILE_STANDARD, 266338402U, 525252ULL, 12345U) == 1);
+    assert(khush_is_hidden_ino_gen_for(10200U, KHUSH_PROFILE_STANDARD, 266338402U, 525252ULL, 0U) == 1);
+
+    assert(khush_ctl_exec("ino 266338402 424242 0 0 888", out, sizeof(out)) == 0);
+    assert(khush_is_hidden_ino_gen_for(10200U, KHUSH_PROFILE_STANDARD, 266338402U, 424242ULL, 777U) == 0);
+    assert(khush_is_hidden_ino_gen_for(10200U, KHUSH_PROFILE_STANDARD, 266338402U, 424242ULL, 888U) == 1);
+    printf("[PASS] inode_generation\n");
+}
+
+static void test_dirent_buffer_compaction(void)
+{
+    khush_policy_init();
+    khush_binder_state_init();
+    char out[256];
+
+    assert(khush_ctl_exec("tx_begin", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("watch 10200 11 com.watch.dir", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("hide 10300 com.hidden.first", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("hide 10301 com.hidden.mid", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("hide 10302 com.hidden.last", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("ino 266338402 999999 0 0 0", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("tx_commit", out, sizeof(out)) == 0);
+
+    uint8_t buf[32768];
+    size_t len = 0;
+    len = append_dirent64(buf, len, sizeof(buf), 1ULL, 1, 4, "com.hidden.first");
+    len = append_dirent64(buf, len, sizeof(buf), 2ULL, 2, 4, ".");
+    len = append_dirent64(buf, len, sizeof(buf), 3ULL, 3, 4, "..");
+    len = append_dirent64(buf, len, sizeof(buf), 4ULL, 4, 4, "com.visible.a");
+    len = append_dirent64(buf, len, sizeof(buf), 5ULL, 5, 4, "com.hidden.mid");
+    len = append_dirent64(buf, len, sizeof(buf), 999999ULL, 6, 4, "com.ino.alias");
+    len = append_dirent64(buf, len, sizeof(buf), 7ULL, 7, 4, "com.visible.b");
+    len = append_dirent64(buf, len, sizeof(buf), 8ULL, 8, 4, "com.hidden.last");
+
+    size_t new_len = len;
+    assert(khush_filter_dirents_user(10200U, KHUSH_PROFILE_STANDARD, 0ULL,
+                                     "/data/data", 266338402U, buf, len, &new_len) == 1);
+    assert(new_len < len);
+    assert(!dirent64_contains(buf, new_len, "com.hidden.first"));
+    assert(!dirent64_contains(buf, new_len, "com.hidden.mid"));
+    assert(!dirent64_contains(buf, new_len, "com.ino.alias"));
+    assert(!dirent64_contains(buf, new_len, "com.hidden.last"));
+    assert(dirent64_contains(buf, new_len, "."));
+    assert(dirent64_contains(buf, new_len, ".."));
+    assert(dirent64_contains(buf, new_len, "com.visible.a"));
+    assert(dirent64_contains(buf, new_len, "com.visible.b"));
+
+    /* Unrelated directory -> zero-copy fast skip */
+    assert(khush_filter_dirents_user(10200U, KHUSH_PROFILE_STANDARD, 0ULL,
+                                     "/system/bin", 12345U, buf, new_len, &new_len) == 0);
+
+    /* Corrupt d_reclen = 0 -> must not loop or crash */
+    uint8_t bad[64];
+    memset(bad, 0, sizeof(bad));
+    size_t bad_len = sizeof(bad);
+    assert(khush_filter_dirents_user(10200U, KHUSH_PROFILE_STANDARD, 0ULL,
+                                     "/data/data", 266338402U, bad, sizeof(bad), &bad_len) == 0);
+
+    /* 400-entry stress buffer */
+    len = 0;
+    for (int i = 0; i < 400; i++) {
+        char nm[48];
+        if (i % 40 == 0) snprintf(nm, sizeof(nm), "com.hidden.mid");
+        else             snprintf(nm, sizeof(nm), "com.app.item%03d", i);
+        len = append_dirent64(buf, len, sizeof(buf), (uint64_t)(1000 + i), i + 1, 4, nm);
+    }
+    new_len = len;
+    assert(khush_filter_dirents_user(10200U, KHUSH_PROFILE_STANDARD, 0ULL,
+                                     "/data/data", 266338402U, buf, len, &new_len) == 1);
+    assert(!dirent64_contains(buf, new_len, "com.hidden.mid"));
+    assert(dirent64_contains(buf, new_len, "com.app.item001"));
+    assert(dirent64_contains(buf, new_len, "com.app.item399"));
+
+    printf("[PASS] dirent_buffer_compaction\n");
+}
+
+static volatile int g_stress_stop;
+
+static void *stress_reader_fn(void *arg)
+{
+    uint32_t id = (uint32_t)(uintptr_t)arg;
+    uint32_t uid = 10200U + (id & 3U);
+    uint8_t dbuf[256];
+    for (int i = 0; i < 20000; i++) {
+        uint32_t wf = khush_get_watch_flags(uid);
+        (void)khush_match_resolved_path_for(uid, wf, "/data/data/com.stress.hidden/files");
+        (void)khush_match_resolved_path_for(uid, wf, "/data/data/com.android.settings/files");
+        (void)khush_is_hidden_ino_gen_for(uid, wf, 266338402U, 700000ULL + (uint64_t)(i & 15), 55U);
+        (void)khush_should_hide_prio(uid, KHUSH_PRIO_USER, 10300, KHUSH_PRIO_USER);
+        if ((i & 63) == 0) {
+            size_t dl = 0;
+            dl = append_dirent64(dbuf, dl, sizeof(dbuf), 1ULL, 1, 4, "com.stress.hidden");
+            dl = append_dirent64(dbuf, dl, sizeof(dbuf), 2ULL, 2, 4, "com.visible.ok");
+            size_t out_l = dl;
+            (void)khush_filter_dirents_user(uid, wf, 0ULL, "/data/data", 266338402U, dbuf, dl, &out_l);
+            KHUSH_TRACE(KHUSH_TEV_VFS, KHUSH_TACT_HIDE, uid, (uint32_t)i, 0U, "stress", 6U);
+        }
+    }
+    return NULL;
+}
+
+static void *stress_writer_fn(void *arg)
+{
+    (void)arg;
+    char out[512];
+    for (int i = 0; i < 200 && !__atomic_load_n(&g_stress_stop, __ATOMIC_RELAXED); i++) {
+        (void)khush_ctl_exec("tx_begin", out, sizeof(out));
+        (void)khush_ctl_exec("watch 10200 63 com.watch.a", out, sizeof(out));
+        (void)khush_ctl_exec("watch 10201 319 com.watch.b", out, sizeof(out));
+        (void)khush_ctl_exec("hide 10300 com.stress.hidden", out, sizeof(out));
+        (void)khush_ctl_exec("allow com.android.settings 10400", out, sizeof(out));
+        (void)khush_ctl_exec("ino 266338402 700000 0 0 55", out, sizeof(out));
+        (void)khush_ctl_exec("tx_commit", out, sizeof(out));
+        if ((i & 7) == 0) {
+            (void)khush_ctl_exec("enable 0", out, sizeof(out));
+            (void)khush_ctl_exec("enable 1", out, sizeof(out));
+        }
+        (void)khush_ctl_exec("status", out, sizeof(out));
+    }
+    return NULL;
+}
+
+static void test_multithread_policy_stress(void)
+{
+    khush_policy_init();
+    khush_binder_state_init();
+    __atomic_store_n(&g_stress_stop, 0, __ATOMIC_RELEASE);
+
+    pthread_t readers[6], writer;
+    assert(pthread_create(&writer, NULL, stress_writer_fn, NULL) == 0);
+    for (int i = 0; i < 6; i++) {
+        assert(pthread_create(&readers[i], NULL, stress_reader_fn, (void *)(uintptr_t)i) == 0);
+    }
+    for (int i = 0; i < 6; i++) assert(pthread_join(readers[i], NULL) == 0);
+    __atomic_store_n(&g_stress_stop, 1, __ATOMIC_RELEASE);
+    assert(pthread_join(writer, NULL) == 0);
+
+    assert(g_khush.bank_readers[0] == 0 && g_khush.bank_readers[1] == 0);
+    printf("[PASS] multithread_policy_stress\n");
+}
+
 int main(void)
 {
     test_parcel_parsers();
@@ -910,6 +1106,9 @@ int main(void)
     test_multiuser_compat_and_edge_cases();
     test_visibility_modes_and_gates();
     test_debug_trace_ring();
-    printf("ALL 7 SUITES PASSED\n");
+    test_inode_generation();
+    test_dirent_buffer_compaction();
+    test_multithread_policy_stress();
+    printf("ALL 10 SUITES PASSED\n");
     return 0;
 }

@@ -65,7 +65,7 @@ static struct khush_vfs_calib   g_calib;
 static struct khush_kver_info   g_kver;
 
 static void *g_fn_btx, *g_fn_bcopy, *g_fn_bioctl, *g_fn_rbioctl;
-static void *g_fn_cwalk, *g_fn_inoperm, *g_fn_iterdir, *g_fn_filldir;
+static void *g_fn_cwalk, *g_fn_vgetattr, *g_fn_vopen, *g_fn_inoperm, *g_fn_iterdir, *g_fn_filldir;
 
 static unsigned long kpm_lookup_cb(const char *name)
 {
@@ -261,6 +261,20 @@ static void after_cwalk(hook_fargs1_t *a, void *u)
         a->ret = (uint64_t)(long)(-ENOENT);
 }
 
+static void before_vfs_path_kpm(hook_fargs4_t *a, void *u)
+{
+    (void)u;
+    if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO), 1)) return;
+    uint32_t uid = (uint32_t)current_uid();
+    if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return;
+    uint32_t wflags = khush_get_watch_flags(uid);
+    if ((wflags & KHUSH_FLAG_VFS_STAT) == 0U) return;
+    if (khush_rt_path_match(uid, wflags, a->arg0, &g_calib, g_ro.cfk, g_fn_d_path)) {
+        a->skip_origin = 1;
+        a->ret = (uint64_t)(long)(-ENOENT);
+    }
+}
+
 static void before_inoperm(hook_fargs3_t *a, void *u)
 {
     (void)u;
@@ -377,8 +391,10 @@ static void kpm_unhook_all(void)
     if (g_fn_iterdir) { hook_unwrap(g_fn_iterdir, before_iterdir, after_iterdir); g_fn_iterdir = NULL; }
     g_khush.dents_active = 0;
 
-    if (g_fn_cwalk)   { hook_unwrap(g_fn_cwalk, before_cwalk, after_cwalk); g_fn_cwalk = NULL; }
-    if (g_fn_inoperm) { hook_unwrap(g_fn_inoperm, before_inoperm, NULL); g_fn_inoperm = NULL; }
+    if (g_fn_cwalk)    { hook_unwrap(g_fn_cwalk, before_cwalk, after_cwalk); g_fn_cwalk = NULL; }
+    if (g_fn_vgetattr) { hook_unwrap(g_fn_vgetattr, before_vfs_path_kpm, NULL); g_fn_vgetattr = NULL; }
+    if (g_fn_vopen)    { hook_unwrap(g_fn_vopen, before_vfs_path_kpm, NULL); g_fn_vopen = NULL; }
+    if (g_fn_inoperm)  { hook_unwrap(g_fn_inoperm, before_inoperm, NULL); g_fn_inoperm = NULL; }
     g_khush.vfs_mode = 0;
 
     for (int i = 0; i < 4; i++) {
@@ -399,10 +415,12 @@ static long khush_init(const char *args, const char *event, void *__user reserve
     khush_policy_init();
     khush_binder_state_init();
     khush_bzero(&g_calib, sizeof(g_calib));
+    g_calib.off_dentry_inode = -1;
+    g_calib.off_inode_gen    = -1;
     khush_bzero(&g_kver, sizeof(g_kver));
     g_khush.task_calib_ok = 1;
     g_fn_btx = g_fn_bcopy = g_fn_bioctl = g_fn_rbioctl = NULL;
-    g_fn_cwalk = g_fn_inoperm = g_fn_iterdir = g_fn_filldir = NULL;
+    g_fn_cwalk = g_fn_vgetattr = g_fn_vopen = g_fn_inoperm = g_fn_iterdir = g_fn_filldir = NULL;
 
     if (resolve_uaccess() != 0) return -1;
     khush_detect_kver_common(&g_kver, &g_ro, kpm_lookup_cb);
@@ -442,6 +460,17 @@ static long khush_init(const char *args, const char *event, void *__user reserve
             g_fn_cwalk = cw;
             vmode |= (1 << 0);
             armed |= KHUSH_GATE_VFS_PATH;
+        } else {
+            void *vg = (void *)kallsyms_lookup_name("vfs_getattr");
+            void *vo = (void *)kallsyms_lookup_name("vfs_open");
+            if (vg && hook_wrap4(vg, before_vfs_path_kpm, NULL, NULL) == HOOK_NO_ERR)
+                g_fn_vgetattr = vg;
+            if (vo && hook_wrap4(vo, before_vfs_path_kpm, NULL, NULL) == HOOK_NO_ERR)
+                g_fn_vopen = vo;
+            if (g_fn_vgetattr || g_fn_vopen) {
+                vmode |= (1 << 0);
+                armed |= KHUSH_GATE_VFS_PATH;
+            }
         }
     }
     if (g_ro.cfk) {
