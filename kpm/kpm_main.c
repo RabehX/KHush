@@ -461,7 +461,8 @@ static long khush_init(const char *args, const char *event, void *__user reserve
             vmode |= (1 << 0);
             armed |= KHUSH_GATE_VFS_PATH;
         } else {
-            void *vg = (void *)kallsyms_lookup_name("vfs_getattr");
+            void *vg = (void *)kallsyms_lookup_name("vfs_getattr_nosec");
+            if (!vg) vg = (void *)kallsyms_lookup_name("vfs_getattr");
             void *vo = (void *)kallsyms_lookup_name("vfs_open");
             if (vg && hook_wrap4(vg, before_vfs_path_kpm, NULL, NULL) == HOOK_NO_ERR)
                 g_fn_vgetattr = vg;

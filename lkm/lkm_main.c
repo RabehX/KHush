@@ -367,6 +367,12 @@ struct getdents_ctx {
     uint32_t wflags;
 };
 
+struct filp_open_ctx {
+    uint32_t uid;
+    uint32_t wflags;
+    uint8_t  pre_hide;
+};
+
 static int btx_entry(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
 {
     if (__builtin_expect(!khush_gate_open(KHUSH_GATE_BINDER), 1)) return 1;
@@ -503,20 +509,14 @@ resolve_fd_or_cwd_dir(int dfd, char *dbuf, size_t dbuf_cap, char **res_out)
 }
 
 static __attribute__((__noinline__)) int
-vfs_sys_check_watched(uint32_t uid, int dfd, const void *upath)
+vfs_match_dfd_path(uint32_t uid, uint32_t wflags, int dfd, const char *path_str)
 {
-    uint32_t wflags = khush_get_watch_flags(uid);
-    if ((wflags & KHUSH_FLAG_VFS_STAT) == 0U) return 0;
+    if (!path_str || !path_str[0]) return 0;
 
-    char ubuf[256];
-    long n = read_ustr_cmd(ubuf, sizeof(ubuf), upath);
-    if (n <= 1) return 0;
-    ubuf[sizeof(ubuf) - 1] = '\0';
-
-    if (ubuf[0] == '/') {
-        if (khush_match_resolved_path_for(uid, wflags, ubuf)) {
+    if (path_str[0] == '/') {
+        if (khush_match_resolved_path_for(uid, wflags, path_str)) {
             __sync_fetch_and_add(&g_khush.stats.vfs_filtered, 1);
-            KHUSH_TRACE(KHUSH_TEV_VFS, KHUSH_TACT_HIDE, uid, wflags, 0U, ubuf, 0U);
+            KHUSH_TRACE(KHUSH_TEV_VFS, KHUSH_TACT_HIDE, uid, wflags, 0U, path_str, 0U);
             return 1;
         }
         return 0;
@@ -529,12 +529,12 @@ vfs_sys_check_watched(uint32_t uid, int dfd, const void *upath)
 
     char full[512];
     size_t dlen = khush_strlen(dir);
-    size_t ulen = khush_strlen(ubuf);
+    size_t ulen = khush_strlen(path_str);
     if (dlen + 1U + ulen >= sizeof(full)) return 0;
     khush_memcpy(full, dir, dlen);
     size_t pos = dlen;
     if (pos == 0U || full[pos - 1U] != '/') full[pos++] = '/';
-    khush_memcpy(full + pos, ubuf, ulen);
+    khush_memcpy(full + pos, path_str, ulen);
     full[pos + ulen] = '\0';
 
     if (khush_match_resolved_path_for(uid, wflags, full)) {
@@ -545,16 +545,50 @@ vfs_sys_check_watched(uint32_t uid, int dfd, const void *upath)
     return 0;
 }
 
-static int vfs_sys_path_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
+/*
+ * Check kernel struct filename->name (already copied by getname(), immune to
+ * cold user page -EFAULT) and poison it in place to "/\x01/\x02" when hidden.
+ * Returns: 0 = not hidden, 1 = hidden & poisoned, 2 = hidden (poison failed).
+ */
+static __attribute__((__noinline__)) int
+vfs_poison_kfilename(uint32_t uid, uint32_t wflags, int dfd, uint64_t fname_ptr)
+{
+    if (!g_ro.cfk || !khush_is_valid_kptr(fname_ptr)) return 0;
+    uint64_t off_name = 0ULL;
+#ifdef KHUSH_KBUILD
+    off_name = (uint64_t)offsetof(struct filename, name);
+#endif
+    uint64_t kstr_u = 0ULL;
+    if (khush_ro_call_cfk(g_ro.cfk, &kstr_u,
+                          (const void *)(uintptr_t)(fname_ptr + off_name), sizeof(kstr_u)) != 0 ||
+        !khush_is_valid_kptr(kstr_u))
+        return 0;
+
+    char kbuf[256];
+    int klen = khush_read_kstr_nofault(g_ro.cfk, g_ro.page_size, kbuf, sizeof(kbuf),
+                                       (const char *)(uintptr_t)kstr_u);
+    if (klen <= 0) return 0;
+    if (!vfs_match_dfd_path(uid, wflags, dfd, kbuf)) return 0;
+
+    static const char enoent_path[5] = { '/', 0x01, '/', 0x02, '\0' };
+    if (g_ro.ctk &&
+        (klen >= 4 || (kstr_u > fname_ptr && kstr_u - fname_ptr < 128ULL)) &&
+        khush_ro_call_ctk(g_ro.ctk, (void *)(uintptr_t)kstr_u,
+                          enoent_path, sizeof(enoent_path)) == 0) {
+        return 1;
+    }
+    return 2;
+}
+
+static int flookup_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
 {
     (void)kp;
     if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_PATH), 1)) return 0;
     uint32_t uid = cur_uid();
     if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return 0;
-    const struct khush_pt_regs *uregs = syscall_arg_regs(regs);
-    if (!uregs || !uregs->regs[1]) return 0;
-    if (vfs_sys_check_watched(uid, (int)(long)uregs->regs[0], (const void *)uregs->regs[1]))
-        return kprobe_skip(regs, -ENOENT_VAL);
+    uint32_t wflags = khush_get_watch_flags(uid);
+    if ((wflags & KHUSH_FLAG_VFS_STAT) == 0U) return 0;
+    (void)vfs_poison_kfilename(uid, wflags, (int)(long)regs->regs[0], regs->regs[1]);
     return 0;
 }
 
@@ -568,6 +602,49 @@ static int vfs_path_ino_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
     if ((wflags & KHUSH_FLAG_VFS_STAT) == 0U) return 0;
     if (khush_rt_path_match(uid, wflags, regs->regs[0], &g_calib, g_ro.cfk, g_fn_d_path))
         return kprobe_skip(regs, -ENOENT_VAL);
+    return 0;
+}
+
+static int filp_open_entry(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
+{
+    if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO), 1)) return 1;
+    uint32_t uid = cur_uid();
+    if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return 1;
+    uint32_t wflags = khush_get_watch_flags(uid);
+    if ((wflags & KHUSH_FLAG_VFS_STAT) == 0U) return 1;
+
+    uint8_t pre_hide = 0;
+    if (khush_gate_open(KHUSH_GATE_VFS_PATH)) {
+        int pr = vfs_poison_kfilename(uid, wflags, (int)(long)regs->regs[0], regs->regs[1]);
+        if (pr == 1) return 1; /* poisoned in place; path_openat will return -ENOENT */
+        if (pr == 2) pre_hide = 1;
+    }
+
+    struct filp_open_ctx c;
+    c.uid      = uid;
+    c.wflags   = wflags;
+    c.pre_hide = pre_hide;
+    khush_memcpy(ri->data, &c, sizeof(c));
+    return 0;
+}
+
+static int filp_open_ret(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
+{
+    struct filp_open_ctx c;
+    khush_memcpy(&c, ri->data, sizeof(c));
+    uint64_t fptr = regs->regs[0];
+    if (c.pre_hide) {
+        if (khush_is_valid_kptr(fptr) && g_fn_fput)
+            khush_rt_call_fput(g_fn_fput, (void *)(uintptr_t)fptr);
+        regs->regs[0] = (uint64_t)(long)(-ENOENT_VAL);
+        return 0;
+    }
+    if (!khush_is_valid_kptr(fptr) || !g_calib.ready || !g_fn_fput) return 0;
+    uint64_t paddr = fptr + (uint64_t)g_calib.off_file_path;
+    if (khush_rt_path_match(c.uid, c.wflags, paddr, &g_calib, g_ro.cfk, g_fn_d_path)) {
+        khush_rt_call_fput(g_fn_fput, (void *)(uintptr_t)fptr);
+        regs->regs[0] = (uint64_t)(long)(-ENOENT_VAL);
+    }
     return 0;
 }
 
@@ -816,15 +893,12 @@ static int prctl_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
     return kprobe_skip(regs, rc);
 }
 
-#define KHUSH_VFS_SYS_COUNT 7
-
 static struct khush_kretprobe g_btx_rp, g_bcopy_rp, g_bioctl_rp, g_rbioctl_rp;
-static struct khush_kretprobe g_getdents_rp;
-static struct khush_kprobe    g_vfs_sys_kps[KHUSH_VFS_SYS_COUNT];
-static struct khush_kprobe    g_vfs_getattr_kp, g_vfs_open_kp;
+static struct khush_kretprobe g_filp_open_rp, g_getdents_rp;
+static struct khush_kprobe    g_flookup_kp, g_vfs_getattr_kp;
 static struct khush_kprobe    g_prio_kps[4], g_writev_kp, g_ctl_kp;
 static int g_ctl_ok, g_bioctl_ok, g_rbioctl_ok;
-static int g_vfs_sys_mask, g_vfs_getattr_ok, g_vfs_open_ok, g_getdents_ok;
+static int g_flookup_ok, g_vfs_getattr_ok, g_filp_open_ok, g_getdents_ok;
 
 static int reg_kp(struct khush_kprobe *kp, const char *sym,
                   int (*pre)(struct khush_kprobe *, struct khush_pt_regs *), int start_disabled)
@@ -882,12 +956,9 @@ static void lkm_unregister_all(void)
     if (g_getdents_ok) { unregister_kretprobe(&g_getdents_rp); g_getdents_ok = 0; }
     g_khush.dents_active = 0;
 
-    for (int i = 0; i < KHUSH_VFS_SYS_COUNT; i++) {
-        if (g_vfs_sys_mask & (1 << i)) unregister_kprobe(&g_vfs_sys_kps[i]);
-    }
-    g_vfs_sys_mask = 0;
-    if (g_vfs_getattr_ok) { unregister_kprobe(&g_vfs_getattr_kp); g_vfs_getattr_ok = 0; }
-    if (g_vfs_open_ok)    { unregister_kprobe(&g_vfs_open_kp);    g_vfs_open_ok = 0; }
+    if (g_flookup_ok)     { unregister_kprobe(&g_flookup_kp);        g_flookup_ok = 0; }
+    if (g_vfs_getattr_ok) { unregister_kprobe(&g_vfs_getattr_kp);    g_vfs_getattr_ok = 0; }
+    if (g_filp_open_ok)   { unregister_kretprobe(&g_filp_open_rp);   g_filp_open_ok = 0; }
     g_khush.vfs_mode = 0;
 
     for (int i = 0; i < 4; i++) {
@@ -942,7 +1013,7 @@ int init_module(void)
     khush_bzero(&g_tcalib, sizeof(g_tcalib));
 #endif
     g_ctl_ok = g_bioctl_ok = g_rbioctl_ok = 0;
-    g_vfs_sys_mask = g_vfs_getattr_ok = g_vfs_open_ok = g_getdents_ok = 0;
+    g_flookup_ok = g_vfs_getattr_ok = g_filp_open_ok = g_getdents_ok = 0;
 
     struct khush_kprobe kp;
     khush_bzero(&kp, sizeof(kp));
@@ -1030,48 +1101,38 @@ int init_module(void)
     g_khush.binder_active = bmask;
     if (bmask) reg_gates |= KHUSH_GATE_BINDER;
 
-    static const struct {
-        const char *wrap_sym;
-        const char *raw_sym;
-    } vfs_sys_defs[KHUSH_VFS_SYS_COUNT] = {
-        { "__arm64_sys_newfstatat",  "sys_newfstatat"  },
-        { "__arm64_sys_statx",       "sys_statx"       },
-        { "__arm64_sys_openat",      "sys_openat"      },
-        { "__arm64_sys_openat2",     "sys_openat2"     },
-        { "__arm64_sys_faccessat",   "sys_faccessat"   },
-        { "__arm64_sys_faccessat2",  "sys_faccessat2"  },
-        { "__arm64_sys_readlinkat",  "sys_readlinkat"  },
-    };
     int vmode = 0;
-    for (int i = 0; i < KHUSH_VFS_SYS_COUNT; i++) {
-        const char *sym = g_syscall_wrapper ? vfs_sys_defs[i].wrap_sym : vfs_sys_defs[i].raw_sym;
-        if (reg_kp(&g_vfs_sys_kps[i], sym, vfs_sys_path_pre, dis) == 0) {
-            g_vfs_sys_mask |= (1 << i);
+    if (g_ro.cfk) {
+        if (g_ro.ctk && reg_kp(&g_flookup_kp, "filename_lookup", flookup_pre, dis) == 0) {
+            g_flookup_ok = 1;
+            vmode |= (1 << 0);
+            reg_gates |= KHUSH_GATE_VFS_PATH;
 #ifdef KHUSH_KBUILD
-            dyn_track_probe(&g_vfs_sys_kps[i], KHUSH_GATE_VFS_PATH);
+            dyn_track_probe(&g_flookup_kp, KHUSH_GATE_VFS_PATH);
 #endif
         }
-    }
-    if (g_vfs_sys_mask) {
-        vmode |= (1 << 0);
-        reg_gates |= KHUSH_GATE_VFS_PATH;
-    }
-    if (g_ro.cfk) {
-        if (reg_kp(&g_vfs_getattr_kp, "vfs_getattr", vfs_path_ino_pre, dis) == 0) {
+        if (reg_kp(&g_vfs_getattr_kp, "vfs_getattr_nosec", vfs_path_ino_pre, dis) == 0 ||
+            reg_kp(&g_vfs_getattr_kp, "vfs_getattr", vfs_path_ino_pre, dis) == 0) {
             g_vfs_getattr_ok = 1;
 #ifdef KHUSH_KBUILD
             dyn_track_probe(&g_vfs_getattr_kp, KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO);
 #endif
         }
-        if (reg_kp(&g_vfs_open_kp, "vfs_open", vfs_path_ino_pre, dis) == 0) {
-            g_vfs_open_ok = 1;
+        if (g_fn_fput &&
+            reg_rp(&g_filp_open_rp, "do_filp_open", filp_open_entry, filp_open_ret,
+                   sizeof(struct filp_open_ctx), dis) == 0) {
+            g_filp_open_ok = 1;
 #ifdef KHUSH_KBUILD
-            dyn_track_probe(&g_vfs_open_kp, KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO);
+            dyn_track_probe(&g_filp_open_rp.kp, KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO);
 #endif
         }
-        if (g_vfs_getattr_ok || g_vfs_open_ok) {
+        if (g_vfs_getattr_ok || g_filp_open_ok) {
             vmode |= (1 << 1);
             reg_gates |= KHUSH_GATE_VFS_INO;
+            if (!g_flookup_ok) {
+                vmode |= (1 << 0);
+                reg_gates |= KHUSH_GATE_VFS_PATH;
+            }
         }
     }
     g_khush.vfs_mode = vmode;

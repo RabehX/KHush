@@ -387,12 +387,25 @@ static int probe_standard_child(void)
     errs += expect_stat_enoent("/data/data/com.khush.hidden");
     errs += expect_stat_enoent("/data/data/com.khush.hidden/probe.txt");
     errs += expect_stat_enoent("/data/data/com.khush.hidden_0700/secret");
+    errs += expect_open_enoent("/data/data/com.khush.hidden_0700/secret");
     errs += expect_stat_enoent("/tmp/link_to_hidden");
     errs += expect_open_enoent("/tmp/link_to_hidden");
     errs += expect_access_enoent("/data/data/com.khush.hidden");
     errs += expect_access_enoent("/data/data/com.khush.hidden_0700/secret");
     errs += expect_readlink_enoent("/data/data/com.khush.hidden/link");
     errs += expect_stat_enoent("/sdcard/KhushSecret");
+    {
+        errno = 0;
+        int cfd = open("/sdcard/KhushSecret/creat_probe", O_CREAT | O_WRONLY, 0644);
+        if (cfd >= 0) {
+            close(cfd);
+            fprintf(stderr, "  ASSERT FAIL: open(O_CREAT, KhushSecret) unexpectedly created\n");
+            errs++;
+        } else if (errno != ENOENT) {
+            fprintf(stderr, "  ASSERT FAIL: open(O_CREAT, KhushSecret) errno=%d\n", errno);
+            errs++;
+        }
+    }
     errs += expect_stat_ok("/data/data/com.khush.visible");
     errs += expect_stat_ok("/sdcard/KhushNormal");
     errs += expect_stat_ok("/data/data/com.khush.watcher/cache/com.khush.hidden");
@@ -523,6 +536,7 @@ int main(void)
     };
     for (size_t i = 0; i < sizeof(dirs_755) / sizeof(dirs_755[0]); i++)
         (void)chmod(dirs_755[i], 0755);
+    (void)chmod("/sdcard/KhushSecret", 0777);
     (void)chmod("/data/data/com.khush.hidden_0700", 0700);
     (void)chmod("/data/adb/khush", 0700);
 
@@ -599,6 +613,8 @@ int main(void)
             fprintf(stderr, "status_at_fail: %s", out);
         fail_msg("STANDARD probe failed");
     }
+    if (expect_stat_enoent("/sdcard/KhushSecret/creat_probe") != 0)
+        fail_msg("O_CREAT leaked file inside hidden dir");
 
     printf("[5/9] Testing STRICT (gate=63 armed=63) + unwatched perf benchmark\n");
     must_raw("tx_begin");

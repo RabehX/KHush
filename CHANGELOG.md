@@ -5,7 +5,7 @@
 Performance overhaul and early bug fixes from `v0.1` testing.
 
 - Switch LKM control channel from `prctl` to `reboot` so idle trap overhead drops to zero
-- Replace per-component `inode_permission` and LTO-fragile `complete_walk` LKM probes with once-per-call `vfs_getattr`, `vfs_open`, and path syscall hooks (fixes `vfs=2` on newer `android16-6.12` builds)
+- Replace per-component `inode_permission` and LTO-fragile `complete_walk` LKM probes with once-per-call `filename_lookup`, `vfs_getattr_nosec`, and `do_filp_open` hooks (fixes `vfs=2` on newer `android16-6.12` builds and eliminates cold-page lookup misses)
 - Replace `iterate_dir` + per-entry `filldir64` LKM probes with a single `getdents64` filter
 - Validate `inode->i_generation` (`FS_IOC_GETVERSION`) to prevent false positives on recycled inodes
 - Auto-reload mismatched release/debug LKM variants on soft reboot in `service.sh`
