@@ -895,10 +895,32 @@ static int prctl_pre(struct khush_kprobe *kp, struct khush_pt_regs *regs)
 
 static struct khush_kretprobe g_btx_rp, g_bcopy_rp, g_bioctl_rp, g_rbioctl_rp;
 static struct khush_kretprobe g_filp_open_rp, g_getdents_rp;
-static struct khush_kprobe    g_flookup_kp, g_vfs_getattr_kp;
+static struct khush_kprobe    g_flookup_kp, g_vfs_getattr_kp, g_vfs_getattr_nosec_kp;
 static struct khush_kprobe    g_prio_kps[4], g_writev_kp, g_ctl_kp;
 static int g_ctl_ok, g_bioctl_ok, g_rbioctl_ok;
-static int g_flookup_ok, g_vfs_getattr_ok, g_filp_open_ok, g_getdents_ok;
+static int g_flookup_ok, g_vfs_getattr_ok, g_vfs_getattr_nosec_ok, g_filp_open_ok, g_getdents_ok;
+
+/* Check whether an arm64 function body directly branches (B/BL) to target. */
+static int arm64_func_calls_target(uint64_t fn_addr, uint64_t target)
+{
+    if (!g_ro.cfk || !khush_is_valid_kptr(fn_addr) || !khush_is_valid_kptr(target))
+        return 0;
+    uint32_t insns[64];
+    if (khush_ro_call_cfk(g_ro.cfk, insns, (const void *)(uintptr_t)fn_addr, sizeof(insns)) != 0)
+        return 0;
+    for (int i = 0; i < 64; i++) {
+        uint32_t w = insns[i];
+        if ((w & 0x7C000000U) == 0x14000000U) {
+            int32_t imm26 = (int32_t)(w & 0x03FFFFFFU);
+            if (imm26 & 0x02000000) imm26 |= (int32_t)0xFC000000U;
+            uint64_t dest = (fn_addr + ((uint64_t)i << 2)) + (uint64_t)((int64_t)imm26 << 2);
+            if (dest == target) return 1;
+        }
+        if (w == 0xD65F03C0U || (w & 0xFFFFFBFFU) == 0xD65F0BFFU)
+            break;
+    }
+    return 0;
+}
 
 static int reg_kp(struct khush_kprobe *kp, const char *sym,
                   int (*pre)(struct khush_kprobe *, struct khush_pt_regs *), int start_disabled)
@@ -956,9 +978,10 @@ static void lkm_unregister_all(void)
     if (g_getdents_ok) { unregister_kretprobe(&g_getdents_rp); g_getdents_ok = 0; }
     g_khush.dents_active = 0;
 
-    if (g_flookup_ok)     { unregister_kprobe(&g_flookup_kp);        g_flookup_ok = 0; }
-    if (g_vfs_getattr_ok) { unregister_kprobe(&g_vfs_getattr_kp);    g_vfs_getattr_ok = 0; }
-    if (g_filp_open_ok)   { unregister_kretprobe(&g_filp_open_rp);   g_filp_open_ok = 0; }
+    if (g_flookup_ok)           { unregister_kprobe(&g_flookup_kp);           g_flookup_ok = 0; }
+    if (g_vfs_getattr_nosec_ok) { unregister_kprobe(&g_vfs_getattr_nosec_kp); g_vfs_getattr_nosec_ok = 0; }
+    if (g_vfs_getattr_ok)       { unregister_kprobe(&g_vfs_getattr_kp);       g_vfs_getattr_ok = 0; }
+    if (g_filp_open_ok)         { unregister_kretprobe(&g_filp_open_rp);      g_filp_open_ok = 0; }
     g_khush.vfs_mode = 0;
 
     for (int i = 0; i < 4; i++) {
@@ -1013,7 +1036,7 @@ int init_module(void)
     khush_bzero(&g_tcalib, sizeof(g_tcalib));
 #endif
     g_ctl_ok = g_bioctl_ok = g_rbioctl_ok = 0;
-    g_flookup_ok = g_vfs_getattr_ok = g_filp_open_ok = g_getdents_ok = 0;
+    g_flookup_ok = g_vfs_getattr_ok = g_vfs_getattr_nosec_ok = g_filp_open_ok = g_getdents_ok = 0;
 
     struct khush_kprobe kp;
     khush_bzero(&kp, sizeof(kp));
@@ -1111,7 +1134,16 @@ int init_module(void)
             dyn_track_probe(&g_flookup_kp, KHUSH_GATE_VFS_PATH);
 #endif
         }
-        if (reg_kp(&g_vfs_getattr_kp, "vfs_getattr_nosec", vfs_path_ino_pre, dis) == 0 ||
+        uint64_t addr_vg  = (uint64_t)khush_rt_call_lookup(lookup, "vfs_getattr");
+        uint64_t addr_vgn = (uint64_t)khush_rt_call_lookup(lookup, "vfs_getattr_nosec");
+        int vg_calls_vgn  = arm64_func_calls_target(addr_vg, addr_vgn);
+        if (addr_vgn && reg_kp(&g_vfs_getattr_nosec_kp, "vfs_getattr_nosec", vfs_path_ino_pre, dis) == 0) {
+            g_vfs_getattr_nosec_ok = 1;
+#ifdef KHUSH_KBUILD
+            dyn_track_probe(&g_vfs_getattr_nosec_kp, KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO);
+#endif
+        }
+        if ((!g_vfs_getattr_nosec_ok || !vg_calls_vgn) &&
             reg_kp(&g_vfs_getattr_kp, "vfs_getattr", vfs_path_ino_pre, dis) == 0) {
             g_vfs_getattr_ok = 1;
 #ifdef KHUSH_KBUILD
@@ -1126,7 +1158,7 @@ int init_module(void)
             dyn_track_probe(&g_filp_open_rp.kp, KHUSH_GATE_VFS_PATH | KHUSH_GATE_VFS_INO);
 #endif
         }
-        if (g_vfs_getattr_ok || g_filp_open_ok) {
+        if (g_vfs_getattr_nosec_ok || g_vfs_getattr_ok || g_filp_open_ok) {
             vmode |= (1 << 1);
             reg_gates |= KHUSH_GATE_VFS_INO;
             if (!g_flookup_ok) {
