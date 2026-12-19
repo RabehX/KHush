@@ -232,7 +232,10 @@ static int run_as_uid(uid_t uid, int (*fn)(void))
 static int check_dir_visibility(const char *dir, const char *hidden_name, const char *visible_name)
 {
     DIR *d = opendir(dir);
-    if (!d) return 1;
+    if (!d) {
+        fprintf(stderr, "  ASSERT FAIL: opendir(%s) errno=%d\n", dir, errno);
+        return 1;
+    }
     int saw_hidden = 0, saw_visible = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -240,8 +243,14 @@ static int check_dir_visibility(const char *dir, const char *hidden_name, const 
         if (visible_name && strcmp(de->d_name, visible_name) == 0) saw_visible = 1;
     }
     closedir(d);
-    if (hidden_name && saw_hidden) return 1;
-    if (visible_name && !saw_visible) return 1;
+    if (hidden_name && saw_hidden) {
+        fprintf(stderr, "  ASSERT FAIL: dir(%s) still shows hidden '%s'\n", dir, hidden_name);
+        return 1;
+    }
+    if (visible_name && !saw_visible) {
+        fprintf(stderr, "  ASSERT FAIL: dir(%s) missing visible '%s'\n", dir, visible_name);
+        return 1;
+    }
     return 0;
 }
 
@@ -249,27 +258,44 @@ static int expect_stat_enoent(const char *path)
 {
     struct stat st;
     errno = 0;
-    return (stat(path, &st) == -1 && errno == ENOENT) ? 0 : 1;
+    int rc = stat(path, &st);
+    if (rc == -1 && errno == ENOENT) return 0;
+    fprintf(stderr, "  ASSERT FAIL: stat_enoent(%s) rc=%d errno=%d\n", path, rc, errno);
+    return 1;
 }
 
 static int expect_stat_ok(const char *path)
 {
     struct stat st;
-    return stat(path, &st) == 0 ? 0 : 1;
+    errno = 0;
+    int rc = stat(path, &st);
+    if (rc == 0) return 0;
+    fprintf(stderr, "  ASSERT FAIL: stat_ok(%s) rc=%d errno=%d\n", path, rc, errno);
+    return 1;
 }
 
 static int expect_open_enoent(const char *path)
 {
     errno = 0;
     int fd = open(path, O_RDONLY);
-    if (fd >= 0) { close(fd); return 1; }
-    return errno == ENOENT ? 0 : 1;
+    if (fd >= 0) {
+        close(fd);
+        fprintf(stderr, "  ASSERT FAIL: open_enoent(%s) unexpectedly opened\n", path);
+        return 1;
+    }
+    if (errno == ENOENT) return 0;
+    fprintf(stderr, "  ASSERT FAIL: open_enoent(%s) errno=%d\n", path, errno);
+    return 1;
 }
 
 static int expect_open_ok(const char *path)
 {
+    errno = 0;
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return 1;
+    if (fd < 0) {
+        fprintf(stderr, "  ASSERT FAIL: open_ok(%s) errno=%d\n", path, errno);
+        return 1;
+    }
     close(fd);
     return 0;
 }
@@ -277,14 +303,20 @@ static int expect_open_ok(const char *path)
 static int expect_access_enoent(const char *path)
 {
     errno = 0;
-    return (access(path, F_OK) == -1 && errno == ENOENT) ? 0 : 1;
+    int rc = access(path, F_OK);
+    if (rc == -1 && errno == ENOENT) return 0;
+    fprintf(stderr, "  ASSERT FAIL: access_enoent(%s) rc=%d errno=%d\n", path, rc, errno);
+    return 1;
 }
 
 static int expect_readlink_enoent(const char *path)
 {
     char buf[128];
     errno = 0;
-    return (readlink(path, buf, sizeof(buf)) == -1 && errno == ENOENT) ? 0 : 1;
+    ssize_t rc = readlink(path, buf, sizeof(buf));
+    if (rc == -1 && errno == ENOENT) return 0;
+    fprintf(stderr, "  ASSERT FAIL: readlink_enoent(%s) rc=%zd errno=%d\n", path, rc, errno);
+    return 1;
 }
 
 static uint64_t now_us(void)
@@ -370,13 +402,22 @@ static int probe_standard_child(void)
     /* Relative dirfd + cwd checks */
     int dfd = open("/data/data", O_RDONLY | O_DIRECTORY);
     if (dfd < 0) {
+        fprintf(stderr, "  ASSERT FAIL: open(/data/data, O_DIRECTORY) errno=%d\n", errno);
         errs++;
     } else {
         struct stat st;
         errno = 0;
-        if (!(fstatat(dfd, "com.khush.hidden/probe.txt", &st, 0) == -1 && errno == ENOENT)) errs++;
+        int rc = fstatat(dfd, "com.khush.hidden/probe.txt", &st, 0);
+        if (!(rc == -1 && errno == ENOENT)) {
+            fprintf(stderr, "  ASSERT FAIL: fstatat(dfd, hidden) rc=%d errno=%d\n", rc, errno);
+            errs++;
+        }
         errno = 0;
-        if (!(faccessat(dfd, "com.khush.hidden_0700/secret", F_OK, 0) == -1 && errno == ENOENT)) errs++;
+        rc = faccessat(dfd, "com.khush.hidden_0700/secret", F_OK, 0);
+        if (!(rc == -1 && errno == ENOENT)) {
+            fprintf(stderr, "  ASSERT FAIL: faccessat(dfd, hidden_0700) rc=%d errno=%d\n", rc, errno);
+            errs++;
+        }
         close(dfd);
     }
     if (chdir("/data/data") == 0) {
@@ -384,13 +425,17 @@ static int probe_standard_child(void)
         errs += expect_access_enoent("com.khush.hidden_0700/secret");
         if (chdir("/") != 0) errs++;
     } else {
+        fprintf(stderr, "  ASSERT FAIL: chdir(/data/data) errno=%d\n", errno);
         errs++;
     }
 
     errs += check_dir_visibility("/data/data", "com.khush.hidden", "com.khush.visible");
     errs += check_dir_visibility("/sdcard", "KhushSecret", "KhushNormal");
     errno = 0;
-    if (getpriority(PRIO_USER, 10300) == -1 && errno != 0) errs++;
+    if (getpriority(PRIO_USER, 10300) == -1 && errno != 0) {
+        fprintf(stderr, "  ASSERT FAIL: getpriority(10300) errno=%d\n", errno);
+        errs++;
+    }
     return errs;
 }
 
@@ -549,8 +594,11 @@ int main(void)
     wait_probe_sync_guest();
     if (run_ctl(out, sizeof(out), "status", NULL) != 0 || !strstr(out, "gate=15 armed=15"))
         fail_msg("STANDARD gate mismatch: %s", out);
-    if (run_as_uid(10200, probe_standard_child) != 0)
+    if (run_as_uid(10200, probe_standard_child) != 0) {
+        if (run_ctl(out, sizeof(out), "status", NULL) == 0)
+            fprintf(stderr, "status_at_fail: %s", out);
         fail_msg("STANDARD probe failed");
+    }
 
     printf("[5/9] Testing STRICT (gate=63 armed=63) + unwatched perf benchmark\n");
     must_raw("tx_begin");
