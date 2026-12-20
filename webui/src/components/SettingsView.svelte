@@ -49,9 +49,10 @@
   const diagPairs = $derived.by(() => {
     const kv = store.kv;
     const loaded = store.loaded;
-    const appsOk = loaded && Number(kv.binder || 0) > 0;
+    const codesOk = Number(kv.codes || 0) > 0;
+    const appsOk = loaded && Number(kv.binder || 0) > 0 && codesOk;
     const filesOk = loaded && (Number(kv.vfs || 0) > 0 || Number(kv.dents || 0) > 0);
-    const readyOk = loaded && kv.calib === "1" && kv.tcalib === "1";
+    const readyOk = loaded && kv.calib === "1" && kv.tcalib === "1" && codesOk;
 
     const pairs = [
       { k: t("diag.engine"), v: loaded ? t("diag.running") : t("status.unloaded"), tone: loaded ? "ok" : "err" },
@@ -95,7 +96,7 @@
 
   async function handleCopyReport() {
     const raw = Object.entries(store.kv).map(([k, v]) => `${k}=${v}`).join(" ");
-    let report = `KHush ${store.kv.ver || "0.1"} | api=${apiSummary()} | ${raw || "unloaded"}`;
+    let report = `KHush ${store.kv.ver || "0.2-beta.2"} | api=${apiSummary()} | ${raw || "unloaded"}`;
     if (!store.loaded) {
       const bootLog = await readBootLog();
       if (bootLog) report += `\n${bootLog}`;
@@ -316,7 +317,7 @@
           </svg>
         </M3Cookie>
         <div style="min-width:0">
-          <div class="about-title">KHush <span class="mono">v{store.kv.ver || "0.1"}{isDebug ? "-debug" : ""}</span></div>
+          <div class="about-title">KHush <span class="mono">v{store.kv.ver || "0.2-beta.2"}{isDebug ? "-debug" : ""}</span></div>
           <div class="about-sub">Shhh... nothing to see here. · RabehX</div>
         </div>
       </div>

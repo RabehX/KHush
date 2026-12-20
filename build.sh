@@ -188,6 +188,7 @@ done
 cp "$ROOT/cli/khush-ctl" "$STAGE/bin/"
 cp "$ROOT/resolver/khush-resolver.dex" "$STAGE/bin/"
 chmod 755 "$STAGE/bin/khush-ctl" "$STAGE/service.sh" "$STAGE/customize.sh" "$STAGE/uninstall.sh"
+chmod 444 "$STAGE/bin/khush-resolver.dex"
 
 (cd "$STAGE" && zip -9qr "$ZIP_OUT" .)
 rm -rf "$STAGE" "$ROOT/lkm/"*.o "$ROOT/kpm/"*.o

@@ -1097,6 +1097,289 @@ static void test_multithread_policy_stress(void)
     printf("[PASS] multithread_policy_stress\n");
 }
 
+static void pw_appinfo_item(struct parcel_writer *w, const char *pkg, uint32_t tail_magic)
+{
+    pw_u32(w, 1U);
+    pw_u32(w, 0U);
+    pw_str8(w, NULL);
+    pw_str8(w, pkg);
+    pw_u32(w, 0U); pw_u32(w, 0U); pw_u32(w, 0U); pw_u32(w, 0U);
+    pw_u32(w, 0xFFFFFFFFU);
+    pw_u32(w, 0U);
+    pw_u32(w, (uint32_t)-10000);
+    pw_u32(w, tail_magic);
+}
+
+static void test_v02_beta2_regressions(void)
+{
+    char out[256];
+    khush_policy_init();
+    khush_binder_state_init();
+    assert(khush_ctl_exec("code 0 1 10", out, sizeof(out)) == 0);  /* getPackageInfo (PKG_ARG0) */
+    assert(khush_ctl_exec("code 0 14 16", out, sizeof(out)) == 0); /* getInstalledApplications (BULK_APPS) */
+    assert(khush_ctl_exec("code 0 4 17", out, sizeof(out)) == 0);  /* getPackagesHoldingPermissions / BULK_FLAGS */
+    assert(khush_ctl_exec("code 0 9 23", out, sizeof(out)) == 0);  /* queryIntentActivities (INTENT) */
+    assert(khush_ctl_exec("intent_ext 1", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("uri_flat 1", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("tx_begin", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("watch 10600 63 com.watcher.app", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("hide 10700 com.secret.tool", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("ino 266338402 990001 0 0 2147483649", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("counts 1 0 0 1 0 0", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("tx_commit", out, sizeof(out)) == 0);
+
+    /* 1. High-bit i_generation (>= 0x80000000U) */
+    assert(khush_is_hidden_ino_gen_for(10600U, 63U, 266338402U, 990001ULL, 0x80000001U) == 1);
+    assert(khush_is_hidden_ino_gen_for(10600U, 63U, 266338402U, 990001ULL, 0x80000002U) == 0);
+
+    /* 2. Android 14-17 BaseParceledListSlice retriever: writeNoException() at offset 0 */
+    struct parcel_writer w, reply_p;
+    struct khush_binder_tx_data tr;
+    int dead = 0;
+
+    pw_init(&w);
+    pw_iface_a11(&w, "android.content.pm.IPackageManager");
+    pw_u32(&w, 0U); pw_u32(&w, 0U); pw_u32(&w, 0U);
+    memset(&tr, 0, sizeof(tr));
+    tr.code = 16U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+    assert(khush_binder_plan_tx(10600U, 6101U, &tr, &dead) == 1);
+
+    pw_init(&reply_p);
+    pw_u32(&reply_p, 0U); pw_u32(&reply_p, 1U); pw_u32(&reply_p, 100U);
+    pw_str16(&reply_p, "android.content.pm.ApplicationInfo");
+    pw_appinfo_item(&reply_p, "com.visible.a", 0x11111111U);
+    pw_u32(&reply_p, 0U);
+    uint64_t roff = reply_p.pos;
+    struct khush_flat_binder_obj fbo = { .type = 0x73682a85U, .handle = 88U };
+    memcpy(reply_p.buf + reply_p.pos, &fbo, sizeof(fbo));
+    reply_p.pos += sizeof(fbo);
+    pw_u32(&reply_p, 0U);
+    deliver_reply(10600U, 6101U, KHUSH_BR_REPLY, reply_p.buf, reply_p.pos, &roff, sizeof(roff));
+    assert(khush_read_u32(reply_p.buf, 8U) == 99U);
+
+    uint32_t req_i = 1U;
+    memset(&tr, 0, sizeof(tr));
+    tr.target = 88ULL; tr.code = 1U; tr.data_size = 4ULL; tr.data_buffer = (uint64_t)(uintptr_t)&req_i;
+    assert(khush_binder_plan_tx(10600U, 6101U, &tr, &dead) == 1);
+    assert(dead == 0);
+
+    uint64_t exc_before = g_khush.stats.slice_excised;
+    uint64_t rep_before = g_khush.stats.reply_hushed;
+    pw_init(&reply_p);
+    pw_u32(&reply_p, 0U); /* Android 14+ writeNoException() */
+    pw_appinfo_item(&reply_p, "com.secret.tool", 0xAAAA5555U);
+    pw_appinfo_item(&reply_p, "com.visible.b", 0x22223333U);
+    pw_u32(&reply_p, 0U); /* trailing 0 marker */
+    deliver_reply(10600U, 6101U, KHUSH_BR_REPLY, reply_p.buf, reply_p.pos, NULL, 0ULL);
+    assert(g_khush.stats.slice_excised == exc_before + 1ULL);
+    assert(g_khush.stats.reply_hushed == rep_before);
+    assert(khush_read_u32(reply_p.buf, 0U) == 0U);
+    assert(khush_read_u32(reply_p.buf, 4U) == 1U);
+
+    /* 3. Final retriever batch (NO trailing 0 marker, non-zero final word preserved) */
+    req_i = 2U;
+    memset(&tr, 0, sizeof(tr));
+    tr.target = 88ULL; tr.code = 1U; tr.data_size = 4ULL; tr.data_buffer = (uint64_t)(uintptr_t)&req_i;
+    assert(khush_binder_plan_tx(10600U, 6101U, &tr, &dead) == 1);
+    assert(dead == 0);
+
+    exc_before = g_khush.stats.slice_excised;
+    rep_before = g_khush.stats.reply_hushed;
+    pw_init(&reply_p);
+    pw_u32(&reply_p, 0U); /* writeNoException() */
+    pw_appinfo_item(&reply_p, "com.secret.tool", 0xDEADBEEFU);
+    uint32_t vis_start = reply_p.pos;
+    pw_appinfo_item(&reply_p, "com.visible.c", 0x12345678U);
+    uint32_t vis_len = reply_p.pos - vis_start;
+    /* Intentionally NO trailing 0 word */
+    deliver_reply(10600U, 6101U, KHUSH_BR_REPLY, reply_p.buf, reply_p.pos, NULL, 0ULL);
+    assert(g_khush.stats.slice_excised == exc_before + 1ULL);
+    assert(g_khush.stats.reply_hushed == rep_before);
+    /* Survived item moved to offset 4, final magic word intact, 0 marker placed at 4 + vis_len */
+    assert(khush_read_u32(reply_p.buf, 4U + vis_len - 4U) == 0x12345678U);
+    assert(khush_read_u32(reply_p.buf, 4U + vis_len) == 0U);
+
+    /* 4. Android 14-17 flat Uri inside Intent (OpaqueUri TYPE_ID=2 and HierarchicalUri TYPE_ID=3) */
+    for (int flat_cfg = 0; flat_cfg <= 1; flat_cfg++) {
+        assert(khush_ctl_exec(flat_cfg ? "uri_flat 1" : "uri_flat 0", out, sizeof(out)) == 0);
+        pw_init(&w);
+        pw_iface_a11(&w, "android.content.pm.IPackageManager");
+        pw_u32(&w, 1U);
+        pw_str8(&w, "android.intent.action.VIEW");
+        pw_u32(&w, 3U); /* HierarchicalUri */
+        pw_str8(&w, "https://example.com/item");
+        pw_str8(&w, NULL); /* mType */
+        pw_str8(&w, NULL); /* mIdentifier */
+        pw_u32(&w, 0U);    /* mFlags */
+        pw_u32(&w, 0U);    /* mExtendedFlags */
+        pw_str8(&w, "com.secret.tool"); /* mPackage */
+        pw_str16(&w, NULL); /* mComponent */
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 23U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        uint64_t ih_before = g_khush.stats.intent_rewritten;
+        assert(khush_binder_plan_tx(10600U, 6102U, &tr, &dead) == 1);
+        assert(g_khush.stats.intent_rewritten == ih_before + 1ULL);
+        assert(khush_binder_tid_has_patches(6102U) == 1);
+        khush_binder_clear_kbuf_patches(6102U);
+
+        /* OpaqueUri TYPE_ID=2 */
+        pw_init(&w);
+        pw_iface_a11(&w, "android.content.pm.IPackageManager");
+        pw_u32(&w, 1U);
+        pw_str8(&w, "android.intent.action.DELETE");
+        pw_u32(&w, 2U); /* OpaqueUri */
+        pw_str8(&w, "package:com.secret.tool");
+        pw_str8(&w, NULL); pw_str8(&w, NULL);
+        pw_u32(&w, 0U); pw_u32(&w, 0U);
+        pw_str8(&w, "com.secret.tool");
+        pw_str16(&w, NULL);
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        ih_before = g_khush.stats.intent_rewritten;
+        assert(khush_binder_plan_tx(10600U, 6103U, &tr, &dead) == 1);
+        assert(g_khush.stats.intent_rewritten == ih_before + 1ULL);
+        khush_binder_clear_kbuf_patches(6103U);
+    }
+
+    /* Legacy Android 12-13 OpaqueUri (uri_flat=0, 2 Parts) still works */
+    assert(khush_ctl_exec("uri_flat 0", out, sizeof(out)) == 0);
+    pw_init(&w);
+    pw_iface_a11(&w, "android.content.pm.IPackageManager");
+    pw_u32(&w, 1U);
+    pw_str8(&w, "android.intent.action.VIEW");
+    pw_u32(&w, 2U); /* Legacy OpaqueUri */
+    pw_str8(&w, "package");
+    pw_u32(&w, 1U); pw_str8(&w, "com.secret.tool"); /* ssp Part (ENCODED=1) */
+    pw_u32(&w, 2U); pw_str8(&w, NULL);              /* frag Part (NULL -> DECODED=2 + null) */
+    pw_str8(&w, NULL); pw_str8(&w, NULL);
+    pw_u32(&w, 0U); pw_u32(&w, 0U);
+    pw_str8(&w, "com.secret.tool");
+    pw_str16(&w, NULL);
+    memset(&tr, 0, sizeof(tr));
+    tr.code = 23U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+    uint64_t ih_leg = g_khush.stats.intent_rewritten;
+    assert(khush_binder_plan_tx(10600U, 6104U, &tr, &dead) == 1);
+    assert(g_khush.stats.intent_rewritten == ih_leg + 1ULL);
+    khush_binder_clear_kbuf_patches(6104U);
+
+    /* 5. STRIP_BULK must NOT corrupt getPackagesHoldingPermissions(String[] perms, long flags, int userId) */
+    pw_init(&w);
+    pw_iface_a11(&w, "android.content.pm.IPackageManager");
+    pw_u32(&w, 1U);
+    pw_str16(&w, "android.permission.INTERNET");
+    pw_u32(&w, 0x00002200U); pw_u32(&w, 0U); pw_u32(&w, 0U);
+    memset(&tr, 0, sizeof(tr));
+    tr.code = 17U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+    uint64_t bs_before = g_khush.stats.bulk_stripped;
+    assert(khush_binder_plan_tx(10600U, 6105U, &tr, &dead) == 1);
+    assert(g_khush.stats.bulk_stripped == bs_before);
+    assert(khush_binder_tid_has_patches(6105U) == 0);
+
+    /* Short BULK_FLAGS (getPersistentApplications: flags + userId, rem == 8) still strips */
+    pw_init(&w);
+    pw_iface_a11(&w, "android.content.pm.IPackageManager");
+    pw_u32(&w, 0x00002200U); pw_u32(&w, 0U);
+    tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+    assert(khush_binder_plan_tx(10600U, 6106U, &tr, &dead) == 1);
+    assert(g_khush.stats.bulk_stripped == bs_before + 1ULL);
+    assert(khush_binder_tid_has_patches(6106U) == 1);
+    khush_binder_clear_kbuf_patches(6106U);
+
+    /* 6. Rust Binder (is_rust=1): BC_TRANSACTION request patch + restore + dead_target + BR_REPLY */
+    pw_init(&w);
+    pw_iface_a11(&w, "android.content.pm.IPackageManager");
+    pw_str16(&w, "com.secret.tool");
+    pw_u32(&w, 0U);
+    uint8_t orig_req[256];
+    assert(w.pos <= sizeof(orig_req));
+    memcpy(orig_req, w.buf, w.pos);
+
+    struct { uint32_t cmd; struct khush_binder_tx_data tr; } __attribute__((packed)) bc_pkt;
+    memset(&bc_pkt, 0, sizeof(bc_pkt));
+    bc_pkt.cmd = KHUSH_BC_TRANSACTION;
+    bc_pkt.tr.target = 1ULL;
+    bc_pkt.tr.code = 10U;
+    bc_pkt.tr.data_size = w.pos;
+    bc_pkt.tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+
+    struct khush_binder_write_read bwr;
+    memset(&bwr, 0, sizeof(bwr));
+    bwr.write_buffer = (uint64_t)(uintptr_t)&bc_pkt;
+    bwr.write_size = sizeof(bc_pkt);
+
+    uint64_t pkg_before = g_khush.stats.pkg_rewritten;
+    struct khush_ioctl_ctx rctx;
+    assert(khush_binder_on_ioctl_enter_ex(10600U, 6201U, &bwr, 0, 1, &rctx) == 1);
+    assert(g_khush.stats.pkg_rewritten == pkg_before + 1ULL);
+    /* Userspace buffer MUST be patched during ioctl */
+    assert(memcmp(w.buf, orig_req, w.pos) != 0);
+    /* Userspace buffer MUST be byte-for-byte restored on ioctl exit */
+    khush_binder_on_ioctl_exit(10600U, &rctx);
+    assert(memcmp(w.buf, orig_req, w.pos) == 0);
+
+    /* Rust Binder BC_TRANSACTION_SG dead_target rewrite + restore */
+    pw_init(&w);
+    pw_iface_a11(&w, "android.content.pm.IPackageManager");
+    pw_u32(&w, 0U); pw_u32(&w, 0U); pw_u32(&w, 0U);
+    memset(&bc_pkt, 0, sizeof(bc_pkt));
+    bc_pkt.cmd = KHUSH_BC_TRANSACTION;
+    bc_pkt.tr.target = 1ULL; bc_pkt.tr.code = 16U;
+    bc_pkt.tr.data_size = w.pos; bc_pkt.tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+
+    pw_init(&reply_p);
+    pw_u32(&reply_p, 0U); pw_u32(&reply_p, 1U); pw_u32(&reply_p, 2U);
+    pw_str16(&reply_p, "android.content.pm.ApplicationInfo");
+    pw_appinfo_item(&reply_p, "com.secret.tool", 0xCAFEBABEU);
+    pw_u32(&reply_p, 0U);
+    roff = reply_p.pos;
+    fbo.handle = 99U;
+    memcpy(reply_p.buf + reply_p.pos, &fbo, sizeof(fbo));
+    reply_p.pos += sizeof(fbo);
+    pw_u32(&reply_p, 0U);
+
+    struct { uint32_t cmd; struct khush_binder_tx_data tr; } __attribute__((packed)) br_pkt;
+    memset(&br_pkt, 0, sizeof(br_pkt));
+    br_pkt.cmd = KHUSH_BR_REPLY;
+    br_pkt.tr.data_buffer = (uint64_t)(uintptr_t)reply_p.buf;
+    br_pkt.tr.data_size = reply_p.pos;
+    br_pkt.tr.data_offsets = (uint64_t)(uintptr_t)&roff;
+    br_pkt.tr.offsets_size = sizeof(roff);
+
+    memset(&bwr, 0, sizeof(bwr));
+    bwr.write_buffer = (uint64_t)(uintptr_t)&bc_pkt;
+    bwr.write_size = sizeof(bc_pkt);
+    bwr.read_buffer = (uint64_t)(uintptr_t)&br_pkt;
+    bwr.read_size = sizeof(br_pkt);
+    exc_before = g_khush.stats.slice_excised;
+    assert(khush_binder_on_ioctl_enter_ex(10600U, 6202U, &bwr, 0, 1, &rctx) == 1);
+    bwr.write_consumed = sizeof(bc_pkt);
+    bwr.read_consumed = sizeof(br_pkt);
+    khush_binder_on_ioctl_exit(10600U, &rctx);
+    assert(g_khush.stats.slice_excised == exc_before + 1ULL);
+
+    /* Now client asks retriever handle=99 for index=1 with orig_N=2, excised=1 -> dead_target! */
+    struct {
+        uint32_t cmd;
+        struct khush_binder_tx_data tr;
+        uint64_t buffers_size;
+    } __attribute__((packed)) bc_sg;
+    memset(&bc_sg, 0, sizeof(bc_sg));
+    uint32_t dead_idx = 1U;
+    bc_sg.cmd = KHUSH_BC_TRANSACTION_SG;
+    bc_sg.tr.target = 99ULL;
+    bc_sg.tr.code = 1U;
+    bc_sg.tr.data_size = 4ULL;
+    bc_sg.tr.data_buffer = (uint64_t)(uintptr_t)&dead_idx;
+    memset(&bwr, 0, sizeof(bwr));
+    bwr.write_buffer = (uint64_t)(uintptr_t)&bc_sg;
+    bwr.write_size = sizeof(bc_sg);
+    assert(khush_binder_on_ioctl_enter_ex(10600U, 6202U, &bwr, 0, 1, &rctx) == 1);
+    assert(bc_sg.tr.target == 0x7FFFFFFFULL);
+    khush_binder_on_ioctl_exit(10600U, &rctx);
+    assert(bc_sg.tr.target == 99ULL);
+
+    printf("[PASS] v02_beta2_regressions\n");
+}
+
 int main(void)
 {
     test_parcel_parsers();
@@ -1109,6 +1392,7 @@ int main(void)
     test_inode_generation();
     test_dirent_buffer_compaction();
     test_multithread_policy_stress();
-    printf("ALL 10 SUITES PASSED\n");
+    test_v02_beta2_regressions();
+    printf("ALL 11 SUITES PASSED\n");
     return 0;
 }

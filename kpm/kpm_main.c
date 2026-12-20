@@ -85,7 +85,15 @@ void khush_os_unlock(khush_lock_t *l, unsigned long flags)
 int khush_os_copy_from_user(void *dst, const void *uaddr, size_t n)
 {
     if (!dst || !uaddr || n == 0) return -1;
-    if (g_fn_cfu_nf)  return g_fn_cfu_nf(dst, (const void __user *)uaddr, n) == 0 ? 0 : -1;
+    if (g_fn_cfu_nf) {
+        if (g_fn_cfu_nf(dst, (const void __user *)uaddr, n) == 0) return 0;
+        uint64_t raw = (uint64_t)(uintptr_t)uaddr;
+        if ((raw >> 56) != 0ULL && khush_is_valid_uptr(uaddr, n)) {
+            const void *untag = (const void *)(uintptr_t)(raw & 0x00FFFFFFFFFFFFFFULL);
+            if (g_fn_cfu_nf(dst, (const void __user *)untag, n) == 0) return 0;
+        }
+        return -1;
+    }
     if (g_fn_cfu_std && khush_is_valid_uptr(uaddr, n))
         return g_fn_cfu_std(dst, (const void __user *)uaddr, (unsigned long)n) == 0UL ? 0 : -1;
     return -1;
@@ -94,7 +102,15 @@ int khush_os_copy_from_user(void *dst, const void *uaddr, size_t n)
 int khush_os_copy_to_user(void *uaddr, const void *src, size_t n)
 {
     if (!uaddr || !src || n == 0) return -1;
-    if (g_fn_ctu_nf) return g_fn_ctu_nf((void __user *)uaddr, src, n) == 0 ? 0 : -1;
+    if (g_fn_ctu_nf) {
+        if (g_fn_ctu_nf((void __user *)uaddr, src, n) == 0) return 0;
+        uint64_t raw = (uint64_t)(uintptr_t)uaddr;
+        if ((raw >> 56) != 0ULL && khush_is_valid_uptr(uaddr, n)) {
+            void *untag = (void *)(uintptr_t)(raw & 0x00FFFFFFFFFFFFFFULL);
+            if (g_fn_ctu_nf((void __user *)untag, src, n) == 0) return 0;
+        }
+        return -1;
+    }
     if (compat_copy_to_user((void __user *)uaddr, src, (int)n) == (int)n) return 0;
     if (g_fn_ctu_std && khush_is_valid_uptr(uaddr, n))
         return g_fn_ctu_std(uaddr, src, (unsigned long)n) == 0UL ? 0 : -1;
@@ -202,9 +218,8 @@ static void after_bcopy(hook_fargs5_t *a, void *u)
                                     a->local.data3, a->local.data4);
 }
 
-static void before_bioctl(hook_fargs3_t *a, void *u)
+static void before_bioctl_common(hook_fargs3_t *a, int is_rust)
 {
-    (void)u;
     a->local.data0 = 0;
     if (__builtin_expect(!khush_gate_open(KHUSH_GATE_BINDER), 1)) return;
     uint32_t cmd = (uint32_t)a->arg1;
@@ -213,13 +228,27 @@ static void before_bioctl(hook_fargs3_t *a, void *u)
     if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return;
 
     struct khush_ioctl_ctx ctx;
-    if (khush_binder_on_ioctl_enter(uid, cur_tid(), (const void *)(uintptr_t)a->arg2,
-                                    (cmd == KHUSH_BINDER_WRITE_READ32), &ctx)) {
+    if (khush_binder_on_ioctl_enter_ex(uid, cur_tid(), (const void *)(uintptr_t)a->arg2,
+                                       (cmd == KHUSH_BINDER_WRITE_READ32), is_rust, &ctx)) {
         a->local.data0 = 1ULL;
         a->local.data1 = (uint64_t)(uintptr_t)ctx.bwr_uaddr;
         a->local.data2 = ctx.orig_read_consumed;
-        a->local.data3 = ((uint64_t)ctx.is_compat << 32) | (uint64_t)ctx.tid;
+        a->local.data3 = ((uint64_t)ctx.is_rust << 40) |
+                         ((uint64_t)ctx.is_compat << 32) |
+                         (uint64_t)ctx.tid;
     }
+}
+
+static void before_bioctl(hook_fargs3_t *a, void *u)
+{
+    (void)u;
+    before_bioctl_common(a, 0);
+}
+
+static void before_rbioctl(hook_fargs3_t *a, void *u)
+{
+    (void)u;
+    before_bioctl_common(a, 1);
 }
 
 static void after_bioctl(hook_fargs3_t *a, void *u)
@@ -231,7 +260,8 @@ static void after_bioctl(hook_fargs3_t *a, void *u)
     ctx.bwr_uaddr = (const void *)(uintptr_t)a->local.data1;
     ctx.orig_read_consumed = a->local.data2;
     ctx.tid = (uint32_t)(a->local.data3 & 0xFFFFFFFFULL);
-    ctx.is_compat = (uint32_t)(a->local.data3 >> 32);
+    ctx.is_compat = (uint16_t)((a->local.data3 >> 32) & 0xFFU);
+    ctx.is_rust   = (uint16_t)((a->local.data3 >> 40) & 0xFFU);
     khush_binder_on_ioctl_exit((uint32_t)current_uid(), &ctx);
 }
 
@@ -383,7 +413,7 @@ static void kpm_unhook_all(void)
     if ((g_khush.binder_active & (1 << 1)) && g_fn_btx)   hook_unwrap(g_fn_btx, before_btx, after_btx);
     if ((g_khush.binder_active & (1 << 1)) && g_fn_bcopy) hook_unwrap(g_fn_bcopy, before_bcopy, after_bcopy);
     if (g_fn_bioctl)  { hook_unwrap(g_fn_bioctl, before_bioctl, after_bioctl); g_fn_bioctl = NULL; }
-    if (g_fn_rbioctl) { hook_unwrap(g_fn_rbioctl, before_bioctl, after_bioctl); g_fn_rbioctl = NULL; }
+    if (g_fn_rbioctl) { hook_unwrap(g_fn_rbioctl, before_rbioctl, after_bioctl); g_fn_rbioctl = NULL; }
     g_fn_btx = g_fn_bcopy = NULL;
     g_khush.binder_active = 0;
 
@@ -410,6 +440,35 @@ static void kpm_unhook_all(void)
     }
 }
 
+static void *resolve_rust_binder_ioctl_kpm(void *c_bioctl)
+{
+    uint64_t c_addr = (uint64_t)(uintptr_t)c_bioctl;
+    uint64_t addr = (uint64_t)kallsyms_lookup_name("rust_binder_ioctl");
+    if (khush_is_valid_kptr(addr) && addr != c_addr) return (void *)(uintptr_t)addr;
+
+    uint64_t rfops = (uint64_t)kallsyms_lookup_name("rust_binder_fops");
+    uint64_t cfops = (uint64_t)kallsyms_lookup_name("binder_fops");
+    if (!khush_is_valid_kptr(rfops) || !khush_is_valid_kptr(cfops) ||
+        !khush_is_valid_kptr(c_addr) || !g_ro.cfk)
+        return NULL;
+
+    uint64_t ptrs[32];
+    if (khush_ro_call_cfk(g_ro.cfk, ptrs, (const void *)(uintptr_t)cfops, sizeof(ptrs)) != 0)
+        return NULL;
+    for (int i = 0; i < 32; i++) {
+        if (ptrs[i] != c_addr) continue;
+        uint64_t fn = 0ULL;
+        if (khush_ro_call_cfk(g_ro.cfk, &fn,
+                              (const void *)(uintptr_t)(rfops + (uint64_t)i * sizeof(uint64_t)),
+                              sizeof(fn)) == 0 &&
+            khush_is_valid_kptr(fn) && fn != c_addr) {
+            return (void *)(uintptr_t)fn;
+        }
+        break;
+    }
+    return NULL;
+}
+
 static long khush_init(const char *args, const char *event, void *__user reserved)
 {
     (void)args; (void)event; (void)reserved;
@@ -433,10 +492,10 @@ static long khush_init(const char *args, const char *event, void *__user reserve
         g_fn_bioctl = bio;
         bmask |= (1 << 0);
     }
-    void *rbio = (void *)kallsyms_lookup_name("rust_binder_ioctl");
-    if (rbio && hook_wrap3(rbio, before_bioctl, after_bioctl, NULL) == HOOK_NO_ERR) {
+    void *rbio = resolve_rust_binder_ioctl_kpm(bio);
+    if (rbio && hook_wrap3(rbio, before_rbioctl, after_bioctl, NULL) == HOOK_NO_ERR) {
         g_fn_rbioctl = rbio;
-        bmask |= (1 << 0);
+        bmask |= (1 << 0) | (1 << 2);
     }
     if (g_fn_binder_copy_to && g_ro.cfk) {
         void *bc = (void *)kallsyms_lookup_name("binder_alloc_copy_user_to_buffer");

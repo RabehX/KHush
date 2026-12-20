@@ -11,6 +11,7 @@
 #include <linux/cred.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
+#include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #ifndef __nocfi
 #define __nocfi
@@ -111,6 +112,10 @@ static copy_from_user_nofault_t    g_fn_cfu;
 static copy_to_user_nofault_t      g_fn_ctu;
 static std_copy_from_user_t        g_fn_cfu_std;
 static std_copy_to_user_t          g_fn_ctu_std;
+#ifdef KHUSH_KBUILD
+static std_copy_from_user_t        g_fn_arch_cfu;
+static std_copy_to_user_t          g_fn_arch_ctu;
+#endif
 static strncpy_from_user_nofault_t g_fn_scfu;
 static khush_d_path_fn_t           g_fn_d_path;
 static khush_fget_fn_t             g_fn_fget;
@@ -245,7 +250,25 @@ noinline __nocfi
 int khush_os_copy_from_user(void *dst, const void *uaddr, size_t n)
 {
     if (!dst || !uaddr || n == 0) return -1;
-    if (g_fn_cfu) return g_fn_cfu(dst, uaddr, n) == 0 ? 0 : -1;
+    if (g_fn_cfu) {
+        if (g_fn_cfu(dst, uaddr, n) == 0) return 0;
+        uint64_t raw = (uint64_t)(uintptr_t)uaddr;
+        if ((raw >> 56) != 0ULL && khush_is_valid_uptr(uaddr, n)) {
+            const void *untag = (const void *)(uintptr_t)(raw & 0x00FFFFFFFFFFFFFFULL);
+            if (g_fn_cfu(dst, untag, n) == 0) return 0;
+#ifdef KHUSH_KBUILD
+            if (g_fn_arch_cfu) {
+                pagefault_disable();
+                unsigned long rem = g_fn_arch_cfu(dst,
+                                                  (const void *)(uintptr_t)(raw & ~(1ULL << 55)),
+                                                  (unsigned long)n);
+                pagefault_enable();
+                if (rem == 0UL) return 0;
+            }
+#endif
+        }
+        return -1;
+    }
     if (g_fn_cfu_std && khush_is_valid_uptr(uaddr, n))
         return g_fn_cfu_std(dst, uaddr, (unsigned long)n) == 0UL ? 0 : -1;
     return -1;
@@ -257,7 +280,24 @@ noinline __nocfi
 int khush_os_copy_to_user(void *uaddr, const void *src, size_t n)
 {
     if (!uaddr || !src || n == 0) return -1;
-    if (g_fn_ctu) return g_fn_ctu(uaddr, src, n) == 0 ? 0 : -1;
+    if (g_fn_ctu) {
+        if (g_fn_ctu(uaddr, src, n) == 0) return 0;
+        uint64_t raw = (uint64_t)(uintptr_t)uaddr;
+        if ((raw >> 56) != 0ULL && khush_is_valid_uptr(uaddr, n)) {
+            void *untag = (void *)(uintptr_t)(raw & 0x00FFFFFFFFFFFFFFULL);
+            if (g_fn_ctu(untag, src, n) == 0) return 0;
+#ifdef KHUSH_KBUILD
+            if (g_fn_arch_ctu) {
+                pagefault_disable();
+                unsigned long rem = g_fn_arch_ctu((void *)(uintptr_t)(raw & ~(1ULL << 55)),
+                                                  src, (unsigned long)n);
+                pagefault_enable();
+                if (rem == 0UL) return 0;
+            }
+#endif
+        }
+        return -1;
+    }
     if (g_fn_ctu_std && khush_is_valid_uptr(uaddr, n))
         return g_fn_ctu_std(uaddr, src, (unsigned long)n) == 0UL ? 0 : -1;
     return -1;
@@ -332,7 +372,15 @@ static inline int kprobe_skip(struct khush_pt_regs *regs, long ret)
 static long read_ustr_cmd(char *dst, size_t cap, const void *usrc)
 {
     if (!dst || !usrc || cap < 2) return -1;
-    if (g_fn_scfu) return call_scfu(dst, usrc, (long)cap);
+    if (g_fn_scfu) {
+        long r = call_scfu(dst, usrc, (long)cap);
+        if (r >= 0) return r;
+        uint64_t raw = (uint64_t)(uintptr_t)usrc;
+        if ((raw >> 56) != 0ULL && khush_is_valid_uptr(usrc, 1)) {
+            r = call_scfu(dst, (const void *)(uintptr_t)(raw & 0x00FFFFFFFFFFFFFFULL), (long)cap);
+            if (r >= 0) return r;
+        }
+    }
     size_t pg_sz = (g_ro.page_size >= 4096ULL) ? (size_t)g_ro.page_size : 4096U;
     size_t pg_mask = pg_sz - 1U;
     size_t off = 0;
@@ -435,7 +483,8 @@ static int bcopy_ret(struct khush_kretprobe_instance *ri, struct khush_pt_regs *
     return 0;
 }
 
-static int bioctl_entry(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
+static int bioctl_entry_common(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs,
+                               int is_rust)
 {
     if (__builtin_expect(!khush_gate_open(KHUSH_GATE_BINDER), 1)) return 1;
     uint32_t cmd = (uint32_t)regs->regs[1];
@@ -444,12 +493,22 @@ static int bioctl_entry(struct khush_kretprobe_instance *ri, struct khush_pt_reg
     if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return 1;
 
     struct khush_ioctl_ctx ctx;
-    if (!khush_binder_on_ioctl_enter(uid, cur_tid(), (const void *)regs->regs[2],
-                                     (cmd == KHUSH_BINDER_WRITE_READ32), &ctx))
+    if (!khush_binder_on_ioctl_enter_ex(uid, cur_tid(), (const void *)regs->regs[2],
+                                        (cmd == KHUSH_BINDER_WRITE_READ32), is_rust, &ctx))
         return 1;
 
     khush_memcpy(ri->data, &ctx, sizeof(ctx));
     return 0;
+}
+
+static int bioctl_entry(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
+{
+    return bioctl_entry_common(ri, regs, 0);
+}
+
+static int rbioctl_entry(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
+{
+    return bioctl_entry_common(ri, regs, 1);
 }
 
 static int ioctl_ret(struct khush_kretprobe_instance *ri, struct khush_pt_regs *regs)
@@ -955,6 +1014,64 @@ static int reg_rp(struct khush_kretprobe *rp, const char *sym,
     return register_kretprobe(rp);
 }
 
+static int reg_rp_addr(struct khush_kretprobe *rp, void *addr,
+                       int (*ent)(struct khush_kretprobe_instance *, struct khush_pt_regs *),
+                       int (*ret)(struct khush_kretprobe_instance *, struct khush_pt_regs *),
+                       size_t data_size, int start_disabled)
+{
+    khush_bzero(rp, sizeof(*rp));
+#ifdef KHUSH_KBUILD
+    rp->kp.addr = (kprobe_opcode_t *)addr;
+    if (start_disabled) rp->kp.flags = KPROBE_FLAG_DISABLED;
+#else
+    rp->kp.addr = addr;
+    (void)start_disabled;
+#endif
+    rp->entry_handler  = ent;
+    rp->handler        = ret;
+    rp->maxactive      = 256;
+    rp->data_size      = data_size;
+    return register_kretprobe(rp);
+}
+
+static uint64_t resolve_rust_binder_ioctl(khush_lookup_fn_t lookup, uint64_t c_bioctl)
+{
+    uint64_t addr = (uint64_t)khush_rt_call_lookup(lookup, "rust_binder_ioctl");
+    if (khush_is_valid_kptr(addr) && addr != c_bioctl) return addr;
+
+    uint64_t rfops = (uint64_t)khush_rt_call_lookup(lookup, "rust_binder_fops");
+    if (!khush_is_valid_kptr(rfops) || !g_ro.cfk) return 0ULL;
+
+#ifdef KHUSH_KBUILD
+    uint64_t fn = 0ULL;
+    if (khush_ro_call_cfk(g_ro.cfk, &fn,
+                          (const void *)(uintptr_t)(rfops + offsetof(struct file_operations, unlocked_ioctl)),
+                          sizeof(fn)) == 0 &&
+        khush_is_valid_kptr(fn) && fn != c_bioctl) {
+        return fn;
+    }
+    return 0ULL;
+#else
+    uint64_t cfops = (uint64_t)khush_rt_call_lookup(lookup, "binder_fops");
+    if (!khush_is_valid_kptr(cfops) || !khush_is_valid_kptr(c_bioctl)) return 0ULL;
+    uint64_t ptrs[32];
+    if (khush_ro_call_cfk(g_ro.cfk, ptrs, (const void *)(uintptr_t)cfops, sizeof(ptrs)) != 0)
+        return 0ULL;
+    for (int i = 0; i < 32; i++) {
+        if (ptrs[i] != c_bioctl) continue;
+        uint64_t fn = 0ULL;
+        if (khush_ro_call_cfk(g_ro.cfk, &fn,
+                              (const void *)(uintptr_t)(rfops + (uint64_t)i * sizeof(uint64_t)),
+                              sizeof(fn)) == 0 &&
+            khush_is_valid_kptr(fn) && fn != c_bioctl) {
+            return fn;
+        }
+        break;
+    }
+    return 0ULL;
+#endif
+}
+
 static void lkm_unregister_all(void)
 {
     if (g_ctl_ok) { unregister_kprobe(&g_ctl_kp); g_ctl_ok = 0; }
@@ -1053,6 +1170,10 @@ int init_module(void)
     g_fn_ctu     = (copy_to_user_nofault_t)khush_lookup_first(lookup, ctu_syms, 2);
     g_fn_cfu_std = (std_copy_from_user_t)khush_rt_call_lookup(lookup, "_copy_from_user");
     g_fn_ctu_std = (std_copy_to_user_t)khush_rt_call_lookup(lookup, "_copy_to_user");
+#ifdef KHUSH_KBUILD
+    g_fn_arch_cfu = (std_copy_from_user_t)khush_rt_call_lookup(lookup, "__arch_copy_from_user");
+    g_fn_arch_ctu = (std_copy_to_user_t)khush_rt_call_lookup(lookup, "__arch_copy_to_user");
+#endif
     g_fn_scfu    = (strncpy_from_user_nofault_t)khush_lookup_first(lookup, scfu_syms, 2);
     if ((!g_fn_cfu && !g_fn_cfu_std) || (!g_fn_ctu && !g_fn_ctu_std)) return -1;
 
@@ -1089,6 +1210,7 @@ int init_module(void)
     uint32_t reg_gates = 0U;
 
     int bmask = 0;
+    uint64_t c_bioctl = (uint64_t)khush_rt_call_lookup(lookup, "binder_ioctl");
     if (reg_rp(&g_bioctl_rp, "binder_ioctl", bioctl_entry, ioctl_ret,
                sizeof(struct khush_ioctl_ctx), dis) == 0) {
         g_bioctl_ok = 1;
@@ -1097,11 +1219,12 @@ int init_module(void)
         dyn_track_probe(&g_bioctl_rp.kp, KHUSH_GATE_BINDER);
 #endif
     }
-    if (khush_rt_call_lookup(lookup, "rust_binder_ioctl") != 0UL &&
-        reg_rp(&g_rbioctl_rp, "rust_binder_ioctl", bioctl_entry, ioctl_ret,
-               sizeof(struct khush_ioctl_ctx), dis) == 0) {
+    uint64_t rbio_addr = resolve_rust_binder_ioctl(lookup, c_bioctl);
+    if (rbio_addr != 0ULL &&
+        reg_rp_addr(&g_rbioctl_rp, (void *)(uintptr_t)rbio_addr, rbioctl_entry, ioctl_ret,
+                    sizeof(struct khush_ioctl_ctx), dis) == 0) {
         g_rbioctl_ok = 1;
-        bmask |= (1 << 0);
+        bmask |= (1 << 0) | (1 << 2);
 #ifdef KHUSH_KBUILD
         dyn_track_probe(&g_rbioctl_rp.kp, KHUSH_GATE_BINDER);
 #endif

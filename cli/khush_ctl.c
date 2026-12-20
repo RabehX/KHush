@@ -37,6 +37,9 @@
 #ifndef KHUSH_FS_IOC_GETVERSION
 #define KHUSH_FS_IOC_GETVERSION _IOR('v', 1, long)
 #endif
+#ifndef PR_GET_TAGGED_ADDR_CTRL
+#define PR_GET_TAGGED_ADDR_CTRL 56
+#endif
 #define KHUSH_NR_SUPERCALL    45
 #define SUPERCALL_KPM_LOAD    0x1020
 #define SUPERCALL_KPM_UNLOAD  0x1021
@@ -350,7 +353,7 @@ static uint32_t read_path_igen(const char *path, mode_t mode)
     long gen = 0;
     int rc = ioctl(fd, KHUSH_FS_IOC_GETVERSION, &gen);
     close(fd);
-    return (rc == 0 && gen > 0) ? (uint32_t)gen : 0U;
+    return (rc == 0 && (uint32_t)gen != 0U) ? (uint32_t)gen : 0U;
 }
 
 static void push_path_ino(const char *key, const char *path, uint32_t owner_appid, int iso_only)
@@ -539,14 +542,23 @@ static void push_hidepath_inos(const char *key, const char *hp)
     }
 }
 
+static void drain_line_tail(FILE *fp, const char *buf)
+{
+    if (!strchr(buf, '\n')) {
+        int ch;
+        while ((ch = fgetc(fp)) != '\n' && ch != EOF) {}
+    }
+}
+
 static void load_packages(void)
 {
     g_pkg_count = 0;
     FILE *fp = fopen(KHUSH_PACKAGES_LIST, "r");
     if (!fp) return;
 
-    char line[MAX_LINE];
+    char line[2048];
     while (fgets(line, sizeof(line), fp) && g_pkg_count < MAX_PKGS) {
+        drain_line_tail(fp, line);
         char pkg[MAX_PKG_LEN];
         char ddir[128], seinfo[96];
         unsigned int uid = 0, dbg = 0;
@@ -750,8 +762,9 @@ static int compute_reload_fingerprint(uint64_t *fp_out, int *has_watch_out)
     if (watch_cnt > 0) {
         FILE *pfp = fopen(KHUSH_PACKAGES_LIST, "r");
         if (pfp) {
-            char line[MAX_LINE];
+            char line[2048];
             while (fgets(line, sizeof(line), pfp)) {
+                drain_line_tail(pfp, line);
                 char pkg[MAX_PKG_LEN];
                 unsigned int uid = 0;
                 if (sscanf(line, "%95s %u", pkg, &uid) != 2 || uid < 10000U || !valid_pkg(pkg))
@@ -807,8 +820,9 @@ static int apply_codes(const char *key, const char *path)
         return 1;
     }
 
-    char out[256], line[256], pending_intent_ext[256];
+    char out[256], line[256], pending_intent_ext[256], pending_uri_flat[256];
     pending_intent_ext[0] = '\0';
+    pending_uri_flat[0] = '\0';
     int reset_done = 0, n = 0;
     while (fgets(line, sizeof(line), fp)) {
         line[strcspn(line, "\r\n")] = '\0';
@@ -820,11 +834,18 @@ static int apply_codes(const char *key, const char *path)
                     (void)send_ctl(key, pending_intent_ext, out, sizeof(out));
                     pending_intent_ext[0] = '\0';
                 }
+                if (pending_uri_flat[0]) {
+                    (void)send_ctl(key, pending_uri_flat, out, sizeof(out));
+                    pending_uri_flat[0] = '\0';
+                }
             }
             if (send_ctl(key, line, out, sizeof(out)) == 0) n++;
         } else if (strncmp(line, "intent_ext ", 11) == 0) {
             if (reset_done) (void)send_ctl(key, line, out, sizeof(out));
             else snprintf(pending_intent_ext, sizeof(pending_intent_ext), "%s", line);
+        } else if (strncmp(line, "uri_flat ", 9) == 0) {
+            if (reset_done) (void)send_ctl(key, line, out, sizeof(out));
+            else snprintf(pending_uri_flat, sizeof(pending_uri_flat), "%s", line);
         }
     }
     if (!use_stdin) fclose(fp);
@@ -1861,6 +1882,53 @@ static void write_filtered_kmsg(FILE *fp)
     if (matched == 0) fprintf(fp, "(no matching kernel messages)\n");
 }
 
+static void detect_binder_impl(char *out, size_t cap)
+{
+    static const char *const paths[] = {
+        "/sys/module/binder/parameters/active_impl",
+        "/sys/module/binder/parameters/impl",
+        "/sys/module/rust_binder/parameters/impl"
+    };
+    char tmp[64];
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (read_small_file(paths[i], tmp, sizeof(tmp)) > 0) {
+            tmp[strcspn(tmp, "\r\n")] = '\0';
+            if (tmp[0]) {
+                snprintf(out, cap, "%s", tmp);
+                return;
+            }
+        }
+    }
+    FILE *mf = fopen("/proc/modules", "r");
+    if (mf) {
+        char line[256];
+        int has_rust = 0;
+        while (fgets(line, sizeof(line), mf)) {
+            if (strncmp(line, "rust_binder ", 12) == 0) { has_rust = 1; break; }
+        }
+        fclose(mf);
+        if (has_rust) {
+            snprintf(out, cap, "rust_binder(module)");
+            return;
+        }
+    }
+    snprintf(out, cap, "c(default)");
+}
+
+static int count_packages_list(void)
+{
+    FILE *fp = fopen(KHUSH_PACKAGES_LIST, "r");
+    if (!fp) return -1;
+    int cnt = 0;
+    char line[2048];
+    while (fgets(line, sizeof(line), fp)) {
+        drain_line_tail(fp, line);
+        if (line[0] && line[0] != '\n') cnt++;
+    }
+    fclose(fp);
+    return cnt;
+}
+
 static int cmd_bugreport(const char *key, const char *out_arg)
 {
     FILE *fp = NULL;
@@ -1922,12 +1990,23 @@ static int cmd_bugreport(const char *key, const char *out_arg)
         else snprintf(mgr_ver, sizeof(mgr_ver), "unknown");
     }
 
+    char binder_impl[64];
+    detect_binder_impl(binder_impl, sizeof(binder_impl));
+    long page_sz = sysconf(_SC_PAGESIZE);
+    long taddr = prctl(PR_GET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
+    int pkg_cnt = count_packages_list();
+
     fprintf(fp, "=== KHush Diagnostic Report ===\n");
     fprintf(fp, "device: %s %s\n", mfg, model);
     fprintf(fp, "android: %s (SDK %s)\n", rel, sdk);
     fprintf(fp, "build: %s\n", disp);
     if (uname(&uts) == 0)
         fprintf(fp, "kernel: %s (%s)\n", uts.release, uts.machine);
+    fprintf(fp, "page_size: %ld\n", page_sz);
+    fprintf(fp, "binder_impl: %s\n", binder_impl);
+    if (taddr >= 0) fprintf(fp, "tagged_addr: 0x%lx\n", (unsigned long)taddr);
+    else fprintf(fp, "tagged_addr: unsupported\n");
+    fprintf(fp, "packages_count: %d\n", pkg_cnt);
     fprintf(fp, "selinux_enforcing: %s\n", se);
     fprintf(fp, "root_manager: %s\n", mgr_ver);
 

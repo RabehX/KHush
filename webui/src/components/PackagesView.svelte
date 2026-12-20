@@ -22,7 +22,7 @@
   const OVERSCAN = 5;
   const VIRT_THRESHOLD = 28;
 
-  let { mode = "scope", sortEpoch = 0, onOpenConfig } = $props();
+  let { mode = "scope", active = true, sortEpoch = 0, onOpenConfig } = $props();
 
   let query = $state("");
   let showSystem = $state(false);
@@ -35,9 +35,9 @@
   let filterEl = $state(null);
   let menuEl = $state(null);
   let otherListEl = $state(null);
-  let scrollY = $state(0);
+  let startRow = $state(0);
   let viewH = $state(typeof window !== "undefined" ? window.innerHeight : 850);
-  let listTop = $state(0);
+  let listTop = 0;
 
   const isScope = $derived(mode === "scope");
   const activeSet = $derived(hiddenKind === "allow" ? store.allowSet : store.hideSet);
@@ -77,21 +77,32 @@
     if (showSystem) ensureSystemInfoLoaded();
   });
 
+  function syncStartRow() {
+    const sy = typeof window !== "undefined" ? (window.scrollY || 0) : 0;
+    const relTop = Math.max(0, sy - listTop);
+    const next = Math.max(0, Math.floor(relTop / STRIDE) - OVERSCAN);
+    if (next !== startRow) startRow = next;
+  }
+
   function measureListTop() {
-    if (!otherListEl) return;
+    if (!otherListEl || !active) return;
     listTop = otherListEl.getBoundingClientRect().top + (window.scrollY || 0);
+    syncStartRow();
   }
 
   $effect(() => {
+    if (!active) return;
     let raf = 0;
-    let needMeasure = false;
+    let needMeasure = true;
     const syncViewport = () => {
       raf = 0;
-      scrollY = window.scrollY || 0;
       if (needMeasure) {
         needMeasure = false;
-        viewH = window.innerHeight || 850;
+        const nh = window.innerHeight || 850;
+        if (nh !== viewH) viewH = nh;
         measureListTop();
+      } else {
+        syncStartRow();
       }
     };
     const onScroll = () => {
@@ -101,8 +112,7 @@
       needMeasure = true;
       if (!raf) raf = requestAnimationFrame(syncViewport);
     };
-    needMeasure = true;
-    syncViewport();
+    raf = requestAnimationFrame(syncViewport);
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", onResize, { passive: true });
     return () => {
@@ -150,10 +160,12 @@
   });
 
   $effect(() => {
+    if (!active) return;
     partitioned.pinned.length;
     partitioned.other.length;
     otherListEl;
-    requestAnimationFrame(measureListTop);
+    const id = requestAnimationFrame(measureListTop);
+    return () => cancelAnimationFrame(id);
   });
 
   const poolState = $derived.by(() => {
@@ -162,8 +174,7 @@
     if (len <= VIRT_THRESHOLD) return { virtual: false, totalH: 0, slots: null };
 
     const poolSize = Math.min(len, Math.max(20, Math.ceil(viewH / STRIDE) + OVERSCAN * 2));
-    const relTop = Math.max(0, scrollY - listTop);
-    const start = Math.max(0, Math.min(len - poolSize, Math.floor(relTop / STRIDE) - OVERSCAN));
+    const start = Math.max(0, Math.min(len - poolSize, startRow));
     const slots = new Array(poolSize);
 
     for (let i = 0; i < poolSize; i++) {
@@ -189,7 +200,7 @@
   });
 
   const effectiveDetailPkg = $derived.by(() => {
-    if (!isScope) return null;
+    if (!isScope || !isExpanded()) return null;
     if (selectedDetailPkg && store.scopeMap.has(selectedDetailPkg)) return selectedDetailPkg;
     for (const r of partitioned.pinned) if (store.scopeMap.has(r.pkg)) return r.pkg;
     for (const r of partitioned.other) if (store.scopeMap.has(r.pkg)) return r.pkg;

@@ -76,7 +76,7 @@ cat << 'EOF' > "$WORKDIR/smoke_init.c"
 #include <unistd.h>
 
 #ifndef KHUSH_EXPECT_VER
-#define KHUSH_EXPECT_VER "0.2-beta.1"
+#define KHUSH_EXPECT_VER "0.2-beta.2"
 #endif
 #ifndef KHUSH_EXPECT_DEBUG
 #define KHUSH_EXPECT_DEBUG 0
@@ -85,8 +85,17 @@ cat << 'EOF' > "$WORKDIR/smoke_init.c"
 #ifndef SYS_ioprio_get
 #define SYS_ioprio_get 31
 #endif
+#ifndef SYS_getdents64
+#define SYS_getdents64 61
+#endif
 #ifndef SYS_delete_module
 #define SYS_delete_module 106
+#endif
+#ifndef PR_SET_TAGGED_ADDR_CTRL
+#define PR_SET_TAGGED_ADDR_CTRL 55
+#endif
+#ifndef PR_TAGGED_ADDR_ENABLE
+#define PR_TAGGED_ADDR_ENABLE (1UL << 0)
 #endif
 
 static void poweroff_now(int code)
@@ -452,6 +461,75 @@ static int probe_standard_child(void)
     return errs;
 }
 
+struct smoke_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[];
+};
+
+static int check_tbi_getdents64(const char *dir, const char *hidden_name, const char *visible_name)
+{
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) {
+        fprintf(stderr, "  ASSERT FAIL: tbi open(%s) errno=%d\n", dir, errno);
+        return 1;
+    }
+    uint8_t raw_buf[4096] __attribute__((aligned(16)));
+    uintptr_t tagged_buf = ((uintptr_t)raw_buf) | (0xB4ULL << 56);
+    int saw_hidden = 0, saw_visible = 0;
+    for (;;) {
+        long n = syscall(SYS_getdents64, fd, (void *)tagged_buf, sizeof(raw_buf));
+        if (n < 0) {
+            fprintf(stderr, "  ASSERT FAIL: tbi getdents64(%s) errno=%d\n", dir, errno);
+            close(fd);
+            return 1;
+        }
+        if (n == 0) break;
+        long pos = 0;
+        while (pos < n) {
+            const struct smoke_dirent64 *d = (const struct smoke_dirent64 *)(raw_buf + pos);
+            if (d->d_reclen < 19 || pos + d->d_reclen > n) {
+                fprintf(stderr, "  ASSERT FAIL: tbi getdents64(%s) corrupt reclen=%u\n", dir, d->d_reclen);
+                close(fd);
+                return 1;
+            }
+            if (hidden_name && strcmp(d->d_name, hidden_name) == 0) saw_hidden = 1;
+            if (visible_name && strcmp(d->d_name, visible_name) == 0) saw_visible = 1;
+            pos += d->d_reclen;
+        }
+    }
+    close(fd);
+    if (hidden_name && saw_hidden) {
+        fprintf(stderr, "  ASSERT FAIL: tbi getdents64(%s) leaked '%s'\n", dir, hidden_name);
+        return 1;
+    }
+    if (visible_name && !saw_visible) {
+        fprintf(stderr, "  ASSERT FAIL: tbi getdents64(%s) missing '%s'\n", dir, visible_name);
+        return 1;
+    }
+    return 0;
+}
+
+static int probe_tbi_child(void)
+{
+    if (prctl(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE, 0, 0, 0) != 0) {
+        fprintf(stderr, "  ASSERT FAIL: PR_SET_TAGGED_ADDR_CTRL errno=%d\n", errno);
+        return 1;
+    }
+    int errs = 0;
+    errs += check_tbi_getdents64("/data/data", "com.khush.hidden", "com.khush.visible");
+    errs += check_tbi_getdents64("/sdcard", "KhushSecret", "KhushNormal");
+
+    char pbuf[128] __attribute__((aligned(16)));
+    snprintf(pbuf, sizeof(pbuf), "/data/data/com.khush.hidden/probe.txt");
+    const char *tpath = (const char *)(((uintptr_t)pbuf) | (0xB4ULL << 56));
+    errs += expect_stat_enoent(tpath);
+    errs += expect_open_enoent(tpath);
+    return errs;
+}
+
 static int probe_strict_child(void)
 {
     int errs = 0;
@@ -558,13 +636,15 @@ int main(void)
         fail_msg("status failed: %s", out);
     printf("status: %s", out);
     static const char *const req_boot[] = {
-        "ver=" KHUSH_EXPECT_VER " backend=lkm enabled=1", "binder=3", "vfs=3",
+        "ver=" KHUSH_EXPECT_VER " backend=lkm enabled=1", "vfs=3",
         "dents=1", "prio=15", "calib=1 tcalib=1", "gate=0 armed=0"
     };
     for (size_t i = 0; i < sizeof(req_boot) / sizeof(req_boot[0]); i++) {
         if (!strstr(out, req_boot[i]))
             fail_msg("boot status missing '%s': %s", req_boot[i], out);
     }
+    if (!strstr(out, "binder=3 ") && !strstr(out, "binder=7 "))
+        fail_msg("boot status unexpected binder mask: %s", out);
     if (KHUSH_EXPECT_DEBUG) {
         if (!strstr(out, "debug=1 trace_seq="))
             fail_msg("debug build missing debug=1 marker: %s", out);
@@ -612,6 +692,11 @@ int main(void)
         if (run_ctl(out, sizeof(out), "status", NULL) == 0)
             fprintf(stderr, "status_at_fail: %s", out);
         fail_msg("STANDARD probe failed");
+    }
+    if (run_as_uid(10200, probe_tbi_child) != 0) {
+        if (run_ctl(out, sizeof(out), "status", NULL) == 0)
+            fprintf(stderr, "status_at_tbi_fail: %s", out);
+        fail_msg("ARM64 Scudo TBI (0xb4) probe failed");
     }
     if (expect_stat_enoent("/sdcard/KhushSecret/creat_probe") != 0)
         fail_msg("O_CREAT leaked file inside hidden dir");

@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script module>
   const loadedIcons = new Set();
+  const failedIcons = new Set();
 </script>
 
 <script>
@@ -10,48 +11,69 @@
 
   let { pkg, label = "", active = false } = $props();
   let imgEl = $state(null);
+  let imgSrc = $state("");
   let loaded = $state(false);
   let failed = $state(false);
-  let lastPkg = "";
 
   $effect(() => {
     const cur = pkg;
-    if (cur !== lastPkg) {
-      lastPkg = cur;
-      failed = false;
-      loaded = loadedIcons.has(cur);
+    const bridge = hasBridge();
+    if (!bridge || !cur || failedIcons.has(cur)) {
+      imgSrc = "";
+      loaded = false;
+      failed = true;
+      return;
     }
-    if (!loaded && imgEl && imgEl.getAttribute("src") === `ksu://icon/${cur}` && imgEl.complete && imgEl.naturalWidth > 0) {
-      loadedIcons.add(cur);
+
+    const url = `ksu://icon/${cur}`;
+    failed = false;
+    if (loadedIcons.has(cur)) {
+      imgSrc = url;
       loaded = true;
+      return;
     }
+
+    loaded = false;
+    imgSrc = "";
+    const timer = setTimeout(() => {
+      imgSrc = url;
+    }, 60);
+    return () => clearTimeout(timer);
   });
 
   function handleLoad() {
+    if (!imgSrc || imgSrc !== `ksu://icon/${pkg}`) return;
+    if (imgEl && imgEl.naturalWidth === 0) return;
     loadedIcons.add(pkg);
     loaded = true;
+  }
+
+  function handleError() {
+    if (!imgSrc || imgSrc !== `ksu://icon/${pkg}`) return;
+    failedIcons.add(pkg);
+    failed = true;
+    loaded = false;
   }
 </script>
 
 <div class="av-wrap">
-  {#if !loaded || failed}
+  <span class="av-fallback" class:is-hidden={loaded && !failed}>
     <M3Cookie variant={active ? "cookie9" : "cookie4"} filled={active}>
       {monogram(pkg, label)}
     </M3Cookie>
-  {/if}
-  {#if hasBridge() && !failed}
+  </span>
+  {#if imgSrc && !failed}
     <img
       bind:this={imgEl}
       class="av-img"
       class:loaded
-      src={`ksu://icon/${pkg}`}
+      src={imgSrc}
       width="44"
       height="44"
       alt=""
-      loading="lazy"
       decoding="async"
       onload={handleLoad}
-      onerror={() => (failed = true)}
+      onerror={handleError}
     />
   {/if}
 </div>

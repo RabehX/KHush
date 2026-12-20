@@ -29,6 +29,7 @@
   import M3Sheet from "./components/M3Sheet.svelte";
 
   let tab = $state("scope");
+  let pkgMode = $state("scope");
   let sortEpoch = $state(0);
   let openSheet = $state(null);
   let flagPkg = $state("");
@@ -49,8 +50,15 @@
   );
   const isDebug = $derived(store.kv.debug === "1");
   const pageSubtitle = $derived(
-    tab === "settings" ? `v${store.kv.ver || "0.2-beta.1"}${isDebug ? " (Debug)" : ""}` : ""
+    tab === "settings" ? `v${store.kv.ver || "0.2-beta.2"}${isDebug ? " (Debug)" : ""}` : ""
   );
+
+  function selectTab(next) {
+    if (next === tab) return;
+    tab = next;
+    if (next === "scope" || next === "hidden") pkgMode = next;
+    if (typeof window !== "undefined" && window.scrollY > 0) window.scrollTo(0, 0);
+  }
   const addLabel = $derived(tab === "folders" ? t("label.add_folder") : t("label.add_app"));
 
   const langOptions = $derived.by(() => {
@@ -249,7 +257,7 @@
   {#if !isCompact()}
     <NavShell
       activeTab={tab}
-      onSelectTab={(next) => (tab = next)}
+      onSelectTab={selectTab}
       showAdd={tab !== "settings"}
       addLabel={t("action.add")}
       onAddClick={openAddForTab}
@@ -287,7 +295,7 @@
             </span>
             <span class="kh-callout-body">{t("banner.offline")}</span>
             {#if tab !== "settings"}
-              <button type="button" class="m3-btn m3-btn-tonal callout-btn" onclick={() => (tab = "settings")}>
+              <button type="button" class="m3-btn m3-btn-tonal callout-btn" onclick={() => selectTab("settings")}>
                 {t("nav.settings")}
               </button>
             {/if}
@@ -316,17 +324,23 @@
               <svg class="kh-ico kh-ico-sm" viewBox="0 0 24 24" fill="none"><use href="#ico-alert" /></svg>
             </span>
             <span class="kh-callout-body">{t("banner.debug")}</span>
-            <button type="button" class="m3-btn m3-btn-tonal callout-btn" onclick={() => (tab = "settings")}>
+            <button type="button" class="m3-btn m3-btn-tonal callout-btn" onclick={() => selectTab("settings")}>
               {t("nav.settings")}
             </button>
           </div>
         {/if}
 
-        {#if tab === "scope" || tab === "hidden"}
-          <PackagesView mode={tab} {sortEpoch} onOpenConfig={openConfigSheet} />
-        {:else if tab === "folders"}
+        <div class:tab-hidden={tab !== "scope" && tab !== "hidden"}>
+          <PackagesView
+            mode={pkgMode}
+            active={tab === "scope" || tab === "hidden"}
+            {sortEpoch}
+            onOpenConfig={openConfigSheet}
+          />
+        </div>
+        {#if tab === "folders"}
           <FoldersView {sortEpoch} onPushFolder={() => pushBackState("folder")} />
-        {:else}
+        {:else if tab === "settings"}
           <SettingsView
             onOpenLanguage={() => showSheet("lang")}
             onOpenReset={() => showSheet("reset")}
@@ -342,7 +356,7 @@
         <svg class="kh-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="#ico-plus" /></svg>
       </button>
     {/if}
-    <NavShell activeTab={tab} onSelectTab={(next) => (tab = next)} />
+    <NavShell activeTab={tab} onSelectTab={selectTab} />
   {/if}
 
   <M3Sheet

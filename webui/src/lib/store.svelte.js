@@ -20,7 +20,9 @@ const BACKUP_PATH = "/sdcard/Download/khush-policy.conf";
 const PKG_RE = /^[a-zA-Z0-9._]{1,95}$/;
 const PATH_RE = /^\/[a-zA-Z0-9._/@+-]{1,126}$/;
 const COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
-const yieldMain = () => globalThis.scheduler?.yield?.() ?? new Promise((r) => setTimeout(r, 0));
+const yieldMain = () => (typeof requestAnimationFrame === "function"
+  ? new Promise((r) => requestAnimationFrame(() => r()))
+  : new Promise((r) => setTimeout(r, 0)));
 
 export const FLAGS = {
   BINDER: 0x001,
@@ -294,7 +296,7 @@ let systemInfoPromise = null;
 let loadGen = 0;
 
 async function hydratePkgInfosChunked(targets, byPkg, userSet, gen) {
-  const BATCH = 40;
+  const BATCH = 20;
   let dirty = false;
   for (let i = 0; i < targets.length; i += BATCH) {
     if (gen !== loadGen) return false;
@@ -480,6 +482,9 @@ export async function recalibrate() {
   if (!store.loaded) {
     await execOk(`sh '${modDir()}/service.sh'`).catch(() => {});
     await refreshStatus();
+  }
+  if (store.loaded && Number(store.kv.codes || 0) === 0) {
+    await execOk(`sh '${modDir()}/service.sh' --resolve-codes`).catch(() => {});
   }
   await execOk(`'${ctlPath()}' calibrate`);
   await refreshStatus();

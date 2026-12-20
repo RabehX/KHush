@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2-beta.2
+
+Real-device fixes across Android 13 to 17 and GKI `5.10` to `6.18`, plus WebUI scroll smoothing.
+
+- Fix ARM64 Scudo TBI (`0xb4...`) and MTE tagged user pointers failing `copy_from_user_nofault` / `copy_to_user_nofault` / `AT S1E0R` on Linux `6.1` to `6.18` (fixes `tx_seen=0` and unfiltered `getdents64` on Android 14 to 17 devices)
+- Fix `BaseParceledListSlice` retriever excision on Android 14 to 17 (`writeNoException` header at offset 0 and final batch without trailing zero marker)
+- Fix `Intent` parcel parsing for Android 14 to 17 flat `OpaqueUri` and `HierarchicalUri` layouts, probed automatically by `AidlCodeResolver`
+- Add Rust Binder (`rust_binder_fops`) ioctl request patching, user-buffer restoration, and reply filtering for `android16-6.12` and `android17-6.18`
+- Fix `codes=0` under `ksud 4.x` and Android 14+ read-only DCL: set `khush-resolver.dex` to `0444`, recover `BOOTCLASSPATH` / `ANDROID_*` in `service.sh`, add `dalvikvm64` fallback and retry, and log resolver errors
+- Fix `khush-ctl` high-bit `i_generation` handling, long `packages.list` lines, and `getPackagesHoldingPermissions` flag stripping; add page size, binder implementation, tagged-address ABI, and package count to `bugreport`
+- Smooth WebUI scrolling and tab switches: quantize virtual pool updates per row, debounce uncached app icon loads, drop forced GPU layer allocation on list rows, keep the apps view mounted across tabs, and report `codes=0` in Settings diagnostics with one-tap recovery via Recalibrate
+
 ## v0.2-beta.1
 
 Performance overhaul and early bug fixes from `v0.1` testing.

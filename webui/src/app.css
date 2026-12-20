@@ -695,8 +695,10 @@ html[dir="rtl"] .search-bar { padding: 0 18px 0 6px; }
   top: 0;
   left: 0;
   right: 0;
-  will-change: transform;
+  transition: background-color var(--ease-std);
 }
+
+.tab-hidden { display: none; }
 
 .seg-list:not(.virtual-pool) > .seg-row:first-child,
 .seg-row.row-first {
@@ -803,6 +805,17 @@ html[dir="rtl"] .search-bar { padding: 0 18px 0 6px; }
   flex-shrink: 0;
   display: grid;
   place-items: center;
+}
+
+.av-fallback {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+}
+
+.av-fallback.is-hidden {
+  visibility: hidden;
 }
 
 .av-img {

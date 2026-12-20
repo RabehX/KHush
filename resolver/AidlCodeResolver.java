@@ -145,8 +145,42 @@ public final class AidlCodeResolver {
 
     public static void main(String[] args) {
         System.out.println("intent_ext " + (hasIntentExtendedFlags() ? 1 : 0));
+        System.out.println("uri_flat " + (hasFlatUriParcel() ? 1 : 0));
         for (Object[] row : SPEC) {
             emit((String) row[0], (Integer) row[1], row);
+        }
+    }
+
+    private static boolean hasFlatUriParcel() {
+        try {
+            Class<?> parcelCls = Class.forName("android.os.Parcel");
+            Class<?> uriCls = Class.forName("android.net.Uri");
+            Object p = parcelCls.getMethod("obtain").invoke(null);
+            try {
+                Object uri = uriCls.getMethod("fromParts", String.class, String.class, String.class)
+                                   .invoke(null, "p", "s", null);
+                uriCls.getMethod("writeToParcel", parcelCls, uriCls).invoke(null, p, uri);
+                byte[] bytes = (byte[]) parcelCls.getMethod("marshall").invoke(p);
+                /* Android 14+ OpaqueUri writes TYPE_ID(2) + single String8("p:s");
+                 * Android 12-13 writes TYPE_ID(2) + String8("p") + Part(ssp) + Part(frag). */
+                if (bytes != null && bytes.length >= 12 && bytes[0] == 2) {
+                    if (bytes[4] == 3 && bytes[8] == 'p' && bytes[9] == ':' && bytes[10] == 's') {
+                        return true;
+                    }
+                    if (bytes[4] == 1 && bytes[8] == 'p' && bytes[9] == 0) {
+                        return false;
+                    }
+                }
+            } finally {
+                parcelCls.getMethod("recycle").invoke(p);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Class<?> verCls = Class.forName("android.os.Build$VERSION");
+            return verCls.getField("SDK_INT").getInt(null) >= 34;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
