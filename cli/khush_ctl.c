@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -39,6 +40,12 @@
 #endif
 #ifndef PR_GET_TAGGED_ADDR_CTRL
 #define PR_GET_TAGGED_ADDR_CTRL 56
+#endif
+#ifndef CLONE_NEWNS
+#define CLONE_NEWNS 0x00020000
+#endif
+#ifndef SYS_setns
+#define SYS_setns 268
 #endif
 #define KHUSH_NR_SUPERCALL    45
 #define SUPERCALL_KPM_LOAD    0x1020
@@ -811,15 +818,8 @@ static void write_reload_stamp(uint64_t stamp)
     close(fd);
 }
 
-static int apply_codes(const char *key, const char *path)
+static int apply_codes_fp(const char *key, FILE *fp)
 {
-    int use_stdin = (strcmp(path, "-") == 0);
-    FILE *fp = use_stdin ? stdin : fopen(path, "r");
-    if (!fp) {
-        fprintf(stderr, "open %s: %s\n", path, strerror(errno));
-        return 1;
-    }
-
     char out[256], line[256], pending_intent_ext[256], pending_uri_flat[256];
     pending_intent_ext[0] = '\0';
     pending_uri_flat[0] = '\0';
@@ -848,9 +848,436 @@ static int apply_codes(const char *key, const char *path)
             else snprintf(pending_uri_flat, sizeof(pending_uri_flat), "%s", line);
         }
     }
+    return n;
+}
+
+static int apply_codes(const char *key, const char *path)
+{
+    int use_stdin = (strcmp(path, "-") == 0);
+    FILE *fp = use_stdin ? stdin : fopen(path, "r");
+    if (!fp) {
+        fprintf(stderr, "open %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    int n = apply_codes_fp(key, fp);
     if (!use_stdin) fclose(fp);
     printf("applied_codes=%d\n", n);
     return n > 0 ? 0 : 1;
+}
+
+static pid_t find_proc_by_name(const char *target)
+{
+    DIR *d = opendir("/proc");
+    if (!d) return -1;
+    struct dirent *de;
+    pid_t found = -1;
+    while ((de = readdir(d)) != NULL) {
+        if (!is_all_digits(de->d_name)) continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%.15s/cmdline", de->d_name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[128];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        if (strcmp(buf, target) == 0) {
+            found = (pid_t)strtol(de->d_name, NULL, 10);
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+#define RES_ENV_MAX 32
+
+struct res_env {
+    char  *items[RES_ENV_MAX];
+    int    count;
+    size_t bcp_len;
+};
+
+static int is_allowed_android_env(const char *k, size_t klen)
+{
+    static const char *const allow[] = {
+        "BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH", "SYSTEMSERVERCLASSPATH",
+        "STANDALONE_SYSTEMSERVER_JARS", "ANDROID_ROOT", "ANDROID_DATA",
+        "ANDROID_STORAGE", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
+        "ANDROID_TZDATA_ROOT", "ANDROID_ASSETS", "ANDROID_BOOTLOGO",
+        "EXTERNAL_STORAGE"
+    };
+    for (size_t i = 0; i < sizeof(allow) / sizeof(allow[0]); i++) {
+        if (strlen(allow[i]) == klen && memcmp(k, allow[i], klen) == 0) return 1;
+    }
+    return 0;
+}
+
+static void res_env_put(struct res_env *e, const char *kv, int overwrite)
+{
+    const char *eq = strchr(kv, '=');
+    if (!eq || eq == kv) return;
+    size_t klen = (size_t)(eq - kv);
+    for (int i = 0; i < e->count; i++) {
+        if (strncmp(e->items[i], kv, klen) == 0 && e->items[i][klen] == '=') {
+            if (!overwrite) return;
+            char *dup = strdup(kv);
+            if (!dup) return;
+            free(e->items[i]);
+            e->items[i] = dup;
+            if (klen == 13 && memcmp(kv, "BOOTCLASSPATH", 13) == 0)
+                e->bcp_len = strlen(eq + 1);
+            return;
+        }
+    }
+    if (e->count + 3 >= RES_ENV_MAX) return;
+    char *dup = strdup(kv);
+    if (!dup) return;
+    e->items[e->count++] = dup;
+    if (klen == 13 && memcmp(kv, "BOOTCLASSPATH", 13) == 0)
+        e->bcp_len = strlen(eq + 1);
+}
+
+static void res_env_load_proc(struct res_env *e, pid_t pid)
+{
+    if (pid <= 0) return;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/environ", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t cap = 65536U;
+    char *buf = malloc(cap);
+    if (!buf) { close(fd); return; }
+    size_t used = 0;
+    while (used + 1 < cap) {
+        ssize_t n = read(fd, buf + used, cap - 1 - used);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = '\0';
+    for (size_t pos = 0; pos < used; ) {
+        const char *entry = buf + pos;
+        size_t elen = strlen(entry);
+        pos += elen + 1;
+        const char *eq = strchr(entry, '=');
+        if (!eq || eq == entry || !eq[1]) continue;
+        if (is_allowed_android_env(entry, (size_t)(eq - entry)))
+            res_env_put(e, entry, 0);
+    }
+    free(buf);
+}
+
+static void res_env_load_rc(struct res_env *e, const char *rc_path)
+{
+    FILE *fp = fopen(rc_path, "r");
+    if (!fp) return;
+    char *line = malloc(8192U);
+    if (!line) { fclose(fp); return; }
+    while (fgets(line, 8192, fp)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "export", 6) != 0 || (p[6] != ' ' && p[6] != '\t')) continue;
+        p += 6;
+        while (*p == ' ' || *p == '\t') p++;
+        char *k = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (!*p || p == k) continue;
+        size_t klen = (size_t)(p - k);
+        *p++ = '\0';
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || !is_allowed_android_env(k, klen)) continue;
+        size_t vlen = strlen(p);
+        char *kv = malloc(klen + 1 + vlen + 1);
+        if (kv) {
+            memcpy(kv, k, klen);
+            kv[klen] = '=';
+            memcpy(kv + klen + 1, p, vlen + 1);
+            res_env_put(e, kv, 0);
+            free(kv);
+        }
+    }
+    free(line);
+    fclose(fp);
+}
+
+static void res_env_free(struct res_env *e)
+{
+    for (int i = 0; i < e->count; i++) free(e->items[i]);
+    e->count = 0;
+}
+
+static uint64_t read_mntns_ino(pid_t pid)
+{
+    char path[64];
+    if (pid <= 0) snprintf(path, sizeof(path), "/proc/self/ns/mnt");
+    else snprintf(path, sizeof(path), "/proc/%d/ns/mnt", (int)pid);
+    struct stat st;
+    return (stat(path, &st) == 0) ? (uint64_t)st.st_ino : 0ULL;
+}
+
+static void enter_android_mntns(pid_t zpid, pid_t sspid)
+{
+    pid_t cands[3] = { zpid, sspid, 1 };
+    uint64_t cur = read_mntns_ino(0);
+    for (int i = 0; i < 3; i++) {
+        if (cands[i] <= 0) continue;
+        uint64_t tgt = read_mntns_ino(cands[i]);
+        if (tgt != 0ULL && tgt != cur) {
+            char nspath[64];
+            snprintf(nspath, sizeof(nspath), "/proc/%d/ns/mnt", (int)cands[i]);
+            int fd = open(nspath, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                if (syscall(SYS_setns, fd, CLONE_NEWNS) == 0) {
+                    if (chdir("/") != 0) {}
+                    cur = tgt;
+                }
+                close(fd);
+            }
+        }
+        if (access("/apex/com.android.art/lib64/libnativeloader.so", R_OK) == 0 &&
+            access("/linkerconfig/ld.config.txt", R_OK) == 0)
+            return;
+    }
+}
+
+static void build_apex_ld_path(char *out, size_t cap)
+{
+    int pos = snprintf(out, cap,
+        "LD_LIBRARY_PATH=/apex/com.android.art/lib64:"
+        "/apex/com.android.runtime/lib64/bionic:"
+        "/apex/com.android.i18n/lib64:"
+        "/apex/com.android.conscrypt/lib64");
+    if (pos < 0 || (size_t)pos >= cap) return;
+
+    DIR *d = opendir("/apex");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "com.android.art@", 16) != 0 &&
+                strncmp(de->d_name, "com.android.runtime@", 20) != 0)
+                continue;
+            char sub[256];
+            snprintf(sub, sizeof(sub), "/apex/%.127s/lib64", de->d_name);
+            if (access(sub, X_OK) == 0 && (size_t)pos + strlen(sub) + 2 < cap)
+                pos += snprintf(out + pos, cap - (size_t)pos, ":%s", sub);
+        }
+        closedir(d);
+    }
+    if ((size_t)pos + 64 < cap)
+        snprintf(out + pos, cap - (size_t)pos,
+                 ":/system/lib64:/system_ext/lib64:/product/lib64:/vendor/lib64");
+}
+
+static int stage_dex_copy(const char *src, const char *dst)
+{
+    int sfd = open(src, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return -1;
+    (void)unlink(dst);
+    int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0444);
+    if (dfd < 0) { close(sfd); return -1; }
+    char buf[4096];
+    int err = 0;
+    for (;;) {
+        ssize_t n = read(sfd, buf, sizeof(buf));
+        if (n < 0) { err = 1; break; }
+        if (n == 0) break;
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(dfd, buf + off, (size_t)(n - off));
+            if (w <= 0) { err = 1; break; }
+            off += w;
+        }
+        if (err) break;
+    }
+    close(sfd);
+    (void)fchmod(dfd, 0444);
+    close(dfd);
+    if (err) { (void)unlink(dst); return -1; }
+    return 0;
+}
+
+static int run_resolver_attempt(const char *key, const char *prog, int is_dvm,
+                                int use_ns, int use_ld_path,
+                                pid_t zpid, pid_t sspid,
+                                const char *dex_path, const char *alt_dex,
+                                const struct res_env *base_env)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0) return 0;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        (void)dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        (void)alarm(15);
+
+        if (use_ns) enter_android_mntns(zpid, sspid);
+
+        if (access(prog, X_OK) != 0) {
+            fprintf(stderr, "resolver skip (unexecutable): %s\n", prog);
+            _exit(127);
+        }
+
+        const char *use_dex = dex_path;
+        if (access(use_dex, R_OK) != 0 && alt_dex && access(alt_dex, R_OK) == 0)
+            use_dex = alt_dex;
+
+        char *envp[RES_ENV_MAX + 4];
+        int ec = 0;
+        for (int i = 0; i < base_env->count && ec < RES_ENV_MAX; i++)
+            envp[ec++] = base_env->items[i];
+
+        char cp_buf[384];
+        snprintf(cp_buf, sizeof(cp_buf), "CLASSPATH=%s", use_dex);
+        envp[ec++] = cp_buf;
+
+        char ld_buf[1024];
+        if (use_ld_path) {
+            build_apex_ld_path(ld_buf, sizeof(ld_buf));
+            envp[ec++] = ld_buf;
+        }
+        envp[ec] = NULL;
+
+        if (is_dvm) {
+            char *av[6] = {
+                (char *)prog, "-cp", (char *)use_dex,
+                "com.rabehx.khush.AidlCodeResolver", NULL, NULL
+            };
+            execve(prog, av, envp);
+        } else {
+            char *av[5] = {
+                (char *)prog, "/system/bin",
+                "com.rabehx.khush.AidlCodeResolver", NULL, NULL
+            };
+            execve(prog, av, envp);
+        }
+        fprintf(stderr, "execve %s failed: %s\n", prog, strerror(errno));
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    FILE *fp = fdopen(pfd[0], "r");
+    int applied = 0;
+    if (fp) {
+        applied = apply_codes_fp(key, fp);
+        fclose(fp);
+    } else {
+        close(pfd[0]);
+    }
+    int st = 0;
+    (void)waitpid(pid, &st, 0);
+    return applied;
+}
+
+static int cmd_resolve_codes(const char *key, const char *dex_arg)
+{
+    char dex_buf[256];
+    const char *dex_path = dex_arg;
+    if (!dex_path || !dex_path[0]) {
+        ssize_t n = readlink("/proc/self/exe", dex_buf, sizeof(dex_buf) - 1);
+        if (n > 0) {
+            dex_buf[n] = '\0';
+            char *slash = strrchr(dex_buf, '/');
+            if (slash) {
+                snprintf(slash + 1, sizeof(dex_buf) - (size_t)(slash + 1 - dex_buf),
+                         "khush-resolver.dex");
+                dex_path = dex_buf;
+            }
+        }
+        if (!dex_path || access(dex_path, R_OK) != 0)
+            dex_path = "/data/adb/modules/khush/bin/khush-resolver.dex";
+    }
+    (void)chmod(dex_path, 0444);
+    if (access(dex_path, R_OK) != 0) {
+        fprintf(stderr, "resolver dex missing: %s\n", dex_path);
+        printf("applied_codes=0\n");
+        return 1;
+    }
+
+    pid_t zpid = find_proc_by_name("zygote64");
+    pid_t sspid = find_proc_by_name("system_server");
+    if (zpid <= 0) zpid = find_proc_by_name("zygote");
+
+    struct res_env env;
+    memset(&env, 0, sizeof(env));
+    res_env_load_proc(&env, zpid);
+    res_env_load_proc(&env, sspid);
+    if (env.bcp_len == 0) {
+        res_env_load_rc(&env, "/init.environ.rc");
+        if (zpid > 0) {
+            char rc_alt[64];
+            snprintf(rc_alt, sizeof(rc_alt), "/proc/%d/root/init.environ.rc", (int)zpid);
+            res_env_load_rc(&env, rc_alt);
+        }
+        if (env.bcp_len == 0) res_env_load_rc(&env, "/proc/1/root/init.environ.rc");
+    }
+    res_env_put(&env, "PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin", 0);
+    res_env_put(&env, "ANDROID_ROOT=/system", 0);
+    res_env_put(&env, "ANDROID_DATA=/data", 0);
+    res_env_put(&env, "ANDROID_STORAGE=/storage", 0);
+    res_env_put(&env, "ANDROID_ART_ROOT=/apex/com.android.art", 0);
+    res_env_put(&env, "ANDROID_I18N_ROOT=/apex/com.android.i18n", 0);
+    res_env_put(&env, "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata", 0);
+    res_env_put(&env, "ANDROID_ASSETS=/system/app", 0);
+
+    static const char alt_dex[] = "/data/local/tmp/.khush_resolver.dex";
+    int staged = 0;
+    uint64_t ns_self = read_mntns_ino(0);
+    uint64_t ns_1 = read_mntns_ino(1);
+    uint64_t ns_z = (zpid > 0) ? read_mntns_ino(zpid) : 0ULL;
+    if ((ns_1 != 0ULL && ns_self != ns_1) || (ns_z != 0ULL && ns_self != ns_z)) {
+        if (stage_dex_copy(dex_path, alt_dex) == 0) staged = 1;
+    }
+
+    static const struct {
+        const char *prog;
+        int         is_dvm;
+        int         use_ns;
+        int         use_ld;
+    } plan[] = {
+        { "/system/bin/app_process64",         0, 1, 0 },
+        { "/system/bin/app_process64",         0, 1, 1 },
+        { "/apex/com.android.art/bin/dalvikvm64", 1, 1, 0 },
+        { "/apex/com.android.art/bin/dalvikvm64", 1, 1, 1 },
+        { "/system/bin/app_process64",         0, 0, 1 },
+        { "/system/bin/app_process",           0, 1, 0 },
+        { "/apex/com.android.art/bin/dalvikvm",   1, 1, 0 },
+    };
+
+    int applied = 0;
+    for (size_t i = 0; i < sizeof(plan) / sizeof(plan[0]); i++) {
+        applied = run_resolver_attempt(key, plan[i].prog, plan[i].is_dvm,
+                                       plan[i].use_ns, plan[i].use_ld,
+                                       zpid, sspid, dex_path,
+                                       staged ? alt_dex : NULL, &env);
+        if (applied > 0) break;
+    }
+
+    if (staged) (void)unlink(alt_dex);
+
+    if (applied <= 0) {
+        int art_self = (access("/apex/com.android.art/lib64/libnativeloader.so", R_OK) == 0);
+        int lcfg_self = (access("/linkerconfig/ld.config.txt", R_OK) == 0);
+        int art_1 = (access("/proc/1/root/apex/com.android.art/lib64/libnativeloader.so", R_OK) == 0);
+        int lcfg_1 = (access("/proc/1/root/linkerconfig/ld.config.txt", R_OK) == 0);
+        fprintf(stderr, "diag: ns_self=%llu ns_1=%llu zpid=%d ns_z=%llu art_self=%d art_1=%d lcfg_self=%d lcfg_1=%d bcp=%zu\n",
+                (unsigned long long)ns_self, (unsigned long long)ns_1,
+                (int)zpid, (unsigned long long)ns_z,
+                art_self, art_1, lcfg_self, lcfg_1, env.bcp_len);
+    }
+
+    res_env_free(&env);
+    printf("applied_codes=%d\n", applied);
+    return applied > 0 ? 0 : 1;
 }
 
 static int reload_policy_locked(const char *key)
@@ -2059,6 +2486,7 @@ static void usage(FILE *fp)
         "  insmod <file.ko>              Load LKM (auto-binds symbols and vermagic)\n"
         "  load <file.kpm> | unload      Load or unload KPM via KernelPatch\n"
         "  apply-codes <file|->          Load AIDL transaction codes\n"
+        "  resolve-codes [dex]           Resolve and load AIDL codes in Android mntns\n"
         "  watch-daemon                  Watch policy.conf and packages.list\n"
         "  trace [--clear]               Dump kernel debug trace ring (debug build)\n"
         "  bugreport [path|-]            Save diagnostic report for GitHub issues\n"
@@ -2127,6 +2555,7 @@ int main(int argc, char **argv)
         return rc == 0 ? 0 : 1;
     }
     if (strcmp(cmd, "apply-codes") == 0 && argc >= 3) return apply_codes(key, argv[2]);
+    if (strcmp(cmd, "resolve-codes") == 0) return cmd_resolve_codes(key, argc >= 3 ? argv[2] : NULL);
     if (strcmp(cmd, "reload") == 0) return reload_policy(key);
     if (strcmp(cmd, "watch-daemon") == 0) return run_watch_daemon(key);
     if (strcmp(cmd, "watch-mode") == 0 && argc >= 4) {

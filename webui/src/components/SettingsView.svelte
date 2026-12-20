@@ -96,7 +96,7 @@
 
   async function handleCopyReport() {
     const raw = Object.entries(store.kv).map(([k, v]) => `${k}=${v}`).join(" ");
-    let report = `KHush ${store.kv.ver || "0.2-beta.2"} | api=${apiSummary()} | ${raw || "unloaded"}`;
+    let report = `KHush ${store.kv.ver || "0.2-beta.3"} | api=${apiSummary()} | ${raw || "unloaded"}`;
     if (!store.loaded) {
       const bootLog = await readBootLog();
       if (bootLog) report += `\n${bootLog}`;
@@ -317,7 +317,7 @@
           </svg>
         </M3Cookie>
         <div style="min-width:0">
-          <div class="about-title">KHush <span class="mono">v{store.kv.ver || "0.2-beta.2"}{isDebug ? "-debug" : ""}</span></div>
+          <div class="about-title">KHush <span class="mono">v{store.kv.ver || "0.2-beta.3"}{isDebug ? "-debug" : ""}</span></div>
           <div class="about-sub">Shhh... nothing to see here. · RabehX</div>
         </div>
       </div>

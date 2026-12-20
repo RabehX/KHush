@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2-beta.3
+
+Fix `codes=0` (`libnativeloader.so` not found) under `ksud 4.x` isolated mount namespaces.
+
+- Add native `khush-ctl resolve-codes` command that enters the live Android mount namespace (`zygote64` / `system_server` / PID 1 via `setns(CLONE_NEWNS)`), clones a clean Android `BOOTCLASSPATH` environment without inherited `LD_*` overrides, stages a read-only `.dex` fallback if needed, and retries across `app_process64`, explicit APEX `LD_LIBRARY_PATH`, and `dalvikvm64`
+- Switch `service.sh` (boot and `--resolve-codes` recovery) to call `khush-ctl resolve-codes` and log concise namespace/APEX diagnostics on failure
+
 ## v0.2-beta.2
 
 Real-device fixes across Android 13 to 17 and GKI `5.10` to `6.18`, plus WebUI scroll smoothing.

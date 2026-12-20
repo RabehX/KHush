@@ -11,7 +11,7 @@
 #endif
 #include "uapi.h"
 
-#define KHUSH_VERSION             "0.2-beta.2"
+#define KHUSH_VERSION             "0.2-beta.3"
 
 #define KHUSH_MAX_WATCHED_UIDS    64
 #define KHUSH_MAX_HIDDEN_PKGS     128

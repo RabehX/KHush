@@ -76,7 +76,7 @@ cat << 'EOF' > "$WORKDIR/smoke_init.c"
 #include <unistd.h>
 
 #ifndef KHUSH_EXPECT_VER
-#define KHUSH_EXPECT_VER "0.2-beta.2"
+#define KHUSH_EXPECT_VER "0.2-beta.3"
 #endif
 #ifndef KHUSH_EXPECT_DEBUG
 #define KHUSH_EXPECT_DEBUG 0

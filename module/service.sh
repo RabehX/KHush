@@ -12,44 +12,6 @@ ERR_LOG="/data/adb/khush/resolver.err"
 mkdir -p /data/adb/khush
 chmod 700 /data/adb/khush
 
-load_android_env() {
-    export ANDROID_ROOT="${ANDROID_ROOT:-/system}"
-    export ANDROID_DATA="${ANDROID_DATA:-/data}"
-    export ANDROID_STORAGE="${ANDROID_STORAGE:-/storage}"
-    export ANDROID_ART_ROOT="${ANDROID_ART_ROOT:-/apex/com.android.art}"
-    export ANDROID_I18N_ROOT="${ANDROID_I18N_ROOT:-/apex/com.android.i18n}"
-    export ANDROID_TZDATA_ROOT="${ANDROID_TZDATA_ROOT:-/apex/com.android.tzdata}"
-
-    if [ -z "${BOOTCLASSPATH:-}" ] && [ -r /init.environ.rc ]; then
-        while read -r _kw _var _val; do
-            [ "$_kw" = "export" ] || continue
-            case "$_var" in
-                BOOTCLASSPATH|DEX2OATBOOTCLASSPATH|SYSTEMSERVERCLASSPATH|STANDALONE_SYSTEMSERVER_JARS|ANDROID_ROOT|ANDROID_DATA|ANDROID_STORAGE|ANDROID_ART_ROOT|ANDROID_I18N_ROOT|ANDROID_TZDATA_ROOT|ANDROID_ASSETS)
-                    eval "export ${_var}=\"\${${_var}:-\$_val}\""
-                    ;;
-            esac
-        done < /init.environ.rc
-    fi
-
-    if [ -z "${BOOTCLASSPATH:-}" ]; then
-        _ZPID=""
-        for _p in $(pidof zygote64 2>/dev/null) $(pidof system_server 2>/dev/null) $(pidof zygote 2>/dev/null); do
-            [ -r "/proc/${_p}/environ" ] && { _ZPID="$_p"; break; }
-        done
-        if [ -n "$_ZPID" ]; then
-            while IFS='=' read -r _k _v; do
-                case "$_k" in
-                    BOOTCLASSPATH|DEX2OATBOOTCLASSPATH|SYSTEMSERVERCLASSPATH|STANDALONE_SYSTEMSERVER_JARS|ANDROID_ROOT|ANDROID_DATA|ANDROID_STORAGE|ANDROID_ART_ROOT|ANDROID_I18N_ROOT|ANDROID_TZDATA_ROOT|ANDROID_ASSETS)
-                        [ -n "$_v" ] && export "${_k}=${_v}"
-                        ;;
-                esac
-            done <<EOF
-$(tr '\0' '\n' < "/proc/${_ZPID}/environ" 2>/dev/null)
-EOF
-        fi
-    fi
-}
-
 codes_applied_ok() {
     case "$1" in
         *"applied_codes="[1-9]*) return 0 ;;
@@ -57,32 +19,14 @@ codes_applied_ok() {
     esac
 }
 
-run_resolver_pass() {
-    for _ap in /system/bin/app_process64 /system/bin/app_process; do
-        [ -x "$_ap" ] || continue
-        CODES_OUT="$(CLASSPATH="$DEX" "$_ap" /system/bin com.rabehx.khush.AidlCodeResolver 2>>"$ERR_LOG" | \
-            "$CTL" apply-codes - 2>&1 || true)"
-        codes_applied_ok "$CODES_OUT" && return 0
-    done
-    for _vm in /apex/com.android.art/bin/dalvikvm64 /system/bin/dalvikvm64 \
-               /apex/com.android.art/bin/dalvikvm /system/bin/dalvikvm; do
-        [ -x "$_vm" ] || continue
-        CODES_OUT="$(CLASSPATH="$DEX" "$_vm" -cp "$DEX" com.rabehx.khush.AidlCodeResolver 2>>"$ERR_LOG" | \
-            "$CTL" apply-codes - 2>&1 || true)"
-        codes_applied_ok "$CODES_OUT" && return 0
-    done
-    return 1
-}
-
 resolve_aidl_codes() {
     chmod 444 "$DEX" 2>/dev/null || true
-    load_android_env
     : > "$ERR_LOG"
     chmod 600 "$ERR_LOG" 2>/dev/null || true
-    CODES_OUT=""
-    if ! run_resolver_pass; then
+    CODES_OUT="$("$CTL" resolve-codes "$DEX" 2>>"$ERR_LOG" || true)"
+    if ! codes_applied_ok "$CODES_OUT"; then
         sleep 3
-        run_resolver_pass || true
+        CODES_OUT="$("$CTL" resolve-codes "$DEX" 2>>"$ERR_LOG" || true)"
     fi
     if codes_applied_ok "$CODES_OUT"; then
         rm -f "$ERR_LOG"
@@ -221,7 +165,7 @@ if is_loaded; then
     echo "codes: ${CODES_OUT:-none}" >> "$LOG"
     if ! codes_applied_ok "$CODES_OUT" && [ -s "$ERR_LOG" ]; then
         echo "resolver_err:" >> "$LOG"
-        head -n 12 "$ERR_LOG" >> "$LOG" 2>/dev/null || true
+        head -n 16 "$ERR_LOG" >> "$LOG" 2>/dev/null || true
     fi
     "$CTL" reload >> "$LOG" 2>&1 || true
     if command -v nohup >/dev/null 2>&1; then
