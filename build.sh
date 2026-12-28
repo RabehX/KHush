@@ -32,7 +32,7 @@ OUT_DIR="$ROOT/out"
 VERSION="$(awk -F= '$1=="version"{print $2; exit}' "$PROP_FILE" | tr -d '\r')"
 VERSION_CODE="$(awk -F= '$1=="versionCode"{print $2; exit}' "$PROP_FILE" | tr -d '\r')"
 
-if ! [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[1-9][0-9]*)?(-(alpha|beta|rc)\.[1-9][0-9]*)?$ ]]; then
+if ! [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[1-9][0-9]*)?(-(alpha|beta|rc|tests)\.[1-9][0-9]*)?$ ]]; then
     echo "Invalid version in module.prop: '$VERSION' (use vX.Y or vX.Y.Z without trailing .0)" >&2
     exit 1
 fi
