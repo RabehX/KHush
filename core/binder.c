@@ -467,6 +467,172 @@ static int plan_slice_retriever_tx(uint32_t uid, const struct khush_binder_tx_da
     return 1;
 }
 
+#define KHUSH_BINDER_SHELL_CMD_TX 0x5F434D44U /* ('_'<<24)|('C'<<16)|('M'<<8)|'D' */
+#define KHUSH_BINDER_TYPE_FD      0x66642A85U /* BINDER_TYPE_FD */
+
+static int shell_str16_eq(const uint16_t *s, uint32_t len, const char *lit, uint32_t lit_len, int ci)
+{
+    if (len != lit_len) return 0;
+    for (uint32_t i = 0; i < lit_len; i++) {
+        uint16_t c = s[i];
+        if (ci && c >= (uint16_t)'A' && c <= (uint16_t)'Z') c = (uint16_t)(c + ('a' - 'A'));
+        if (c != (uint16_t)(unsigned char)lit[i]) return 0;
+    }
+    return 1;
+}
+
+static int shell_opt_takes_val(const uint16_t *s, uint32_t len)
+{
+    return shell_str16_eq(s, len, "--user", 6U, 0) ||
+           shell_str16_eq(s, len, "--uid", 5U, 0);
+}
+
+/* PackageManagerService.onShellCommand() does not restrict callingUid to ROOT/SHELL, so an
+ * untrusted app with QUERY_ALL_PACKAGES can run `pm list packages` / `pm path` (or send raw
+ * SHELL_COMMAND_TRANSACTION = 0x5F434D44) and enumerate packages in-process inside system_server.
+ * Wire layout: 3 x flat_binder_object (in/out/err) + String16[] args + ShellCallback + ResultReceiver. */
+__attribute__((__noinline__))
+static void plan_shell_command_tx(uint32_t uid, const struct khush_binder_tx_data *tr,
+                                  uint32_t wflags, uint64_t self_key, struct tx_plan *pl)
+{
+    if (!tr->data_buffer || tr->data_size < 52ULL || tr->data_size > 65536ULL) return;
+    uint32_t dsize = (uint32_t)tr->data_size;
+
+    uint8_t fds[72];
+    uint32_t fds_len = (dsize < sizeof(fds)) ? dsize : (uint32_t)sizeof(fds);
+    if (khush_os_copy_from_user(fds, (const void *)(uintptr_t)tr->data_buffer, fds_len) != 0)
+        return;
+
+    uint32_t args_off = 0U;
+    if (dsize >= 76U && fds_len >= 72U &&
+        khush_read_u32(fds, 0U) == KHUSH_BINDER_TYPE_FD &&
+        khush_read_u32(fds, 24U) == KHUSH_BINDER_TYPE_FD &&
+        khush_read_u32(fds, 48U) == KHUSH_BINDER_TYPE_FD) {
+        args_off = 72U;
+    } else if (dsize >= 52U && fds_len >= 48U &&
+               khush_read_u32(fds, 0U) == KHUSH_BINDER_TYPE_FD &&
+               khush_read_u32(fds, 16U) == KHUSH_BINDER_TYPE_FD &&
+               khush_read_u32(fds, 32U) == KHUSH_BINDER_TYPE_FD) {
+        args_off = 48U;
+    } else if (tr->data_offsets && tr->offsets_size >= 24ULL) {
+        uint64_t off2 = 0ULL;
+        uint32_t t2 = 0U;
+        if (khush_os_copy_from_user(&off2, (const void *)(uintptr_t)(tr->data_offsets + 16ULL), 8U) == 0 &&
+            off2 + 28ULL <= dsize &&
+            khush_u_read_u32(tr->data_buffer, dsize, (uint32_t)off2, &t2) == 0 &&
+            t2 == KHUSH_BINDER_TYPE_FD) {
+            args_off = (uint32_t)off2 + 24U;
+        }
+    }
+    if (args_off == 0U && tr->data_offsets && tr->offsets_size >= 12ULL) {
+        uint32_t off2 = 0U;
+        uint32_t t2 = 0U;
+        if (khush_os_copy_from_user(&off2, (const void *)(uintptr_t)(tr->data_offsets + 8ULL), 4U) == 0 &&
+            off2 + 20U <= dsize &&
+            khush_u_read_u32(tr->data_buffer, dsize, off2, &t2) == 0 &&
+            t2 == KHUSH_BINDER_TYPE_FD) {
+            args_off = off2 + 16U;
+        }
+    }
+    if (args_off == 0U || args_off + 8U > dsize) return;
+
+    uint32_t raw_argc = 0U;
+    if (khush_u_read_u32(tr->data_buffer, dsize, args_off, &raw_argc) != 0) return;
+    int32_t argc = (int32_t)raw_argc;
+    if (argc <= 0 || argc > 32) return;
+
+    __sync_fetch_and_add(&g_khush.stats.tx_seen, 1);
+
+    uint16_t sbuf[KHUSH_MAX_PKG_LEN];
+    struct khush_str_ref ref;
+    uint32_t cur = args_off + 4U;
+    if (khush_u_skip_str16(tr->data_buffer, dsize, cur, &ref, sbuf, KHUSH_MAX_PKG_LEN) != 0)
+        return;
+    cur = ref.next_offset;
+
+    /* 1=list, 2=block-bulk, 3=single-pkg-lookup, 4=pkg-or-block-all */
+    int mode = 0;
+    if (shell_str16_eq(sbuf, ref.count, "list", 4U, 0)) {
+        mode = 1;
+    } else if (shell_str16_eq(sbuf, ref.count, "-l", 2U, 1) ||
+               shell_str16_eq(sbuf, ref.count, "-lf", 3U, 1) ||
+               shell_str16_eq(sbuf, ref.count, "resolve-activity", 16U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "query-activities", 16U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "query-services", 14U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "query-receivers", 15U, 0)) {
+        mode = 2;
+    } else if (shell_str16_eq(sbuf, ref.count, "path", 4U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "-p", 2U, 1) ||
+               shell_str16_eq(sbuf, ref.count, "get-harmful-app-warning", 23U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "get-app-metadata", 16U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "get-archived-package-metadata", 29U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "get-package-storage-stats", 25U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "get-moduleinfo", 14U, 0)) {
+        mode = 3;
+    } else if (shell_str16_eq(sbuf, ref.count, "dump", 4U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "dump-package", 12U, 0) ||
+               shell_str16_eq(sbuf, ref.count, "get-app-links", 13U, 0)) {
+        mode = 4;
+    } else {
+        KHUSH_TRACE(KHUSH_TEV_BINDER, KHUSH_TACT_SKIP, uid, 0xFFU, tr->code, NULL, 0U);
+        return;
+    }
+
+    if (mode == 2) {
+        pl->dead_target = 1;
+        khush_arm_log_suppress(uid);
+        __sync_fetch_and_add(&g_khush.stats.intent_rewritten, 1);
+        return;
+    }
+
+    int start_i = 1;
+    if (mode == 1) {
+        if (argc < 2) return;
+        if (khush_u_skip_str16(tr->data_buffer, dsize, cur, &ref, sbuf, KHUSH_MAX_PKG_LEN) != 0)
+            return;
+        cur = ref.next_offset;
+        int is_pkg_list =
+            shell_str16_eq(sbuf, ref.count, "packages", 8U, 0) ||
+            shell_str16_eq(sbuf, ref.count, "package", 7U, 0) ||
+            shell_str16_eq(sbuf, ref.count, "instrumentation", 15U, 0) ||
+            shell_str16_eq(sbuf, ref.count, "sdks", 4U, 0) ||
+            shell_str16_eq(sbuf, ref.count, "initial-non-stopped-system-packages", 35U, 0);
+        if (!is_pkg_list) return;
+        start_i = 2;
+    }
+
+    int skip_next = 0;
+    int has_pos = 0;
+    int patched = 0;
+    for (int i = start_i; i < argc && cur < dsize; i++) {
+        int rc = khush_u_skip_str16(tr->data_buffer, dsize, cur, &ref, sbuf, KHUSH_MAX_PKG_LEN);
+        if (rc < 0) break;
+        cur = ref.next_offset;
+        if (rc != 0 || ref.count == 0U) continue;
+        if (skip_next) {
+            skip_next = 0;
+            continue;
+        }
+        if (sbuf[0] == (uint16_t)'-') {
+            if (shell_opt_takes_val(sbuf, ref.count)) skip_next = 1;
+            continue;
+        }
+        has_pos = 1;
+        if (ref.count < KHUSH_MAX_PKG_LEN &&
+            khush_is_pkg_hidden_for_u16(wflags, self_key, sbuf, ref.count)) {
+            plan_emit_str_patch(pl, ref.data_offset, sbuf, ref.count, 1,
+                                &g_khush.stats.pkg_rewritten);
+            patched = 1;
+        }
+    }
+
+    if ((mode == 1 && !patched) || (mode == 4 && !has_pos)) {
+        pl->dead_target = 1;
+        khush_arm_log_suppress(uid);
+        __sync_fetch_and_add(&g_khush.stats.pkg_rewritten, 1);
+    }
+}
+
 __attribute__((__noinline__))
 static void plan_single_tx(uint32_t uid, const struct khush_binder_tx_data *tr,
                            uint32_t wflags, uint64_t self_key, struct tx_plan *pl)
@@ -477,6 +643,11 @@ static void plan_single_tx(uint32_t uid, const struct khush_binder_tx_data *tr,
     if (tr->code == 1U && tr->data_size == 4ULL && tr->data_buffer &&
         plan_slice_retriever_tx(uid, tr, pl))
         return;
+
+    if (tr->code == KHUSH_BINDER_SHELL_CMD_TX && tr->data_buffer) {
+        plan_shell_command_tx(uid, tr, wflags, self_key, pl);
+        return;
+    }
 
     if (!tr->data_buffer || tr->data_size < 20ULL) return;
     uint32_t dsize = (tr->data_size > 65536ULL) ? 65536U : (uint32_t)tr->data_size;

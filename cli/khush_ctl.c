@@ -54,7 +54,7 @@
 #define SUPERCALL_KPM_CONTROL     0x1022
 #define KP_VER_CODE               0x000e00U
 
-#define MAX_PKGS      2048
+#define MAX_PKGS      4096
 #define MAX_PKG_LEN   96
 #define MAX_LINE      512
 #define MAX_USER_IDS  16
@@ -503,7 +503,7 @@ static int match_dname_pkg(const char *dname, uint32_t *owner_appid_out, int *is
     int idx = find_pkg_idx_len(dname, plen);
     if (idx < 0) return 0;
     uint8_t fl = g_pkgs[idx].flags;
-    if (fl & PKG_F_HIDDEN) {
+    if ((fl & (PKG_F_HIDDEN | PKG_F_PUSHED)) == (PKG_F_HIDDEN | PKG_F_PUSHED)) {
         *owner_appid_out = uid_to_appid(g_pkgs[idx].uid);
         *iso_only_out = 0;
         return 1;
@@ -726,7 +726,7 @@ static void count_intent_matches(const char *cmd, uint32_t *hidden_out, uint32_t
         size_t plen = (size_t)(slash - s);
         int idx = find_pkg_idx_len(s, plen);
         if (idx < 0) continue;
-        if (g_pkgs[idx].flags & PKG_F_HIDDEN) {
+        if ((g_pkgs[idx].flags & (PKG_F_HIDDEN | PKG_F_PUSHED)) == (PKG_F_HIDDEN | PKG_F_PUSHED)) {
             (*hidden_out)++;
             (*iso_out)++;
         } else if (g_pkgs[idx].flags & PKG_F_ISO) {
@@ -1380,9 +1380,33 @@ static int cmd_resolve_codes(const char *key, const char *dex_arg)
     return applied > 0 ? 0 : 1;
 }
 
+static int pkg_has_residual_dir(const char *pkg)
+{
+    struct stat st;
+    char p[256];
+    snprintf(p, sizeof(p), "/data/data/%.95s", pkg);
+    if (lstat(p, &st) == 0) return 1;
+    snprintf(p, sizeof(p), "/data/user_de/0/%.95s", pkg);
+    if (lstat(p, &st) == 0) return 1;
+    for (int u = 0; u < g_user_id_count; u++) {
+        if (strcmp(g_user_ids[u], "0") != 0) {
+            snprintf(p, sizeof(p), "/data/user/%.15s/%.95s", g_user_ids[u], pkg);
+            if (lstat(p, &st) == 0) return 1;
+            snprintf(p, sizeof(p), "/data/user_de/%.15s/%.95s", g_user_ids[u], pkg);
+            if (lstat(p, &st) == 0) return 1;
+        }
+        snprintf(p, sizeof(p), "/data/media/%.15s/Android/data/%.95s", g_user_ids[u], pkg);
+        if (lstat(p, &st) == 0) return 1;
+        snprintf(p, sizeof(p), "/data/media/%.15s/Android/obb/%.95s", g_user_ids[u], pkg);
+        if (lstat(p, &st) == 0) return 1;
+    }
+    return 0;
+}
+
 static int reload_policy_locked(const char *key)
 {
     load_packages();
+    int installed_pkg_count = g_pkg_count;
     load_user_ids();
     (void)calibrate_kernel_all(key, 0);
 
@@ -1432,7 +1456,7 @@ static int reload_policy_locked(const char *key)
         enrich_allowlist_packages();
     }
 
-    int watches = 0, hides = 0, allows = 0, iso_cnt = 0, paths = 0;
+    int watches = 0, hides = 0, skipped_uninstalled = 0, allows = 0, iso_cnt = 0, paths = 0;
     uint32_t apps_hidden = 0, iso_total = 0;
     while (fgets(line, sizeof(line), fp)) {
         drain_line_tail(fp, line);
@@ -1448,17 +1472,6 @@ static int reload_policy_locked(const char *key)
                 char cmd[192];
                 snprintf(cmd, sizeof(cmd), "watch %u %u %.95s", uid, wflags, pkg);
                 if (send_ctl(key, cmd, out, sizeof(out)) == 0) watches++;
-            }
-        } else if (strncmp(line, "hide=", 5) == 0) {
-            const char *pkg = line + 5;
-            if (!valid_pkg(pkg)) continue;
-            uint32_t uid = lookup_uid(pkg);
-            char cmd[192];
-            snprintf(cmd, sizeof(cmd), "hide %u %.95s", uid, pkg);
-            if (send_ctl(key, cmd, out, sizeof(out)) == 0) {
-                hides++;
-                if (uid >= 10000U) apps_hidden++;
-                if (need_vfs_ino) push_pkg_inos(key, pkg, uid_to_appid(uid), 0);
             }
         } else if (strncmp(line, "allow=", 6) == 0) {
             const char *pkg = line + 6;
@@ -1484,6 +1497,38 @@ static int reload_policy_locked(const char *key)
         }
     }
     fclose(fp);
+
+    /* Push hidden packages in priority order so large imported blacklists (e.g. HMA 500+ entries)
+     * never evict actually-installed packages from the kernel table:
+     *   1) Installed packages (uid >= 10000)
+     *   2) Uninstalled packages that still have residual directories on disk
+     *   3) Early-boot fallback if packages.list was unavailable (installed_pkg_count == 0) */
+    for (int i = 0; i < g_pkg_count; i++) {
+        if (!(g_pkgs[i].flags & PKG_F_HIDDEN) || g_pkgs[i].uid < 10000U) continue;
+        char cmd[192];
+        snprintf(cmd, sizeof(cmd), "hide %u %.95s", g_pkgs[i].uid, g_pkgs[i].pkg);
+        if (send_ctl(key, cmd, out, sizeof(out)) == 0) {
+            hides++;
+            apps_hidden++;
+            g_pkgs[i].flags |= PKG_F_PUSHED;
+            if (need_vfs_ino) push_pkg_inos(key, g_pkgs[i].pkg, uid_to_appid(g_pkgs[i].uid), 0);
+        }
+    }
+    for (int i = 0; i < g_pkg_count; i++) {
+        uint8_t fl = g_pkgs[i].flags;
+        if (!(fl & PKG_F_HIDDEN) || (fl & PKG_F_PUSHED)) continue;
+        if (installed_pkg_count > 0 && !pkg_has_residual_dir(g_pkgs[i].pkg)) {
+            skipped_uninstalled++;
+            continue;
+        }
+        char cmd[192];
+        snprintf(cmd, sizeof(cmd), "hide 0 %.95s", g_pkgs[i].pkg);
+        if (send_ctl(key, cmd, out, sizeof(out)) == 0) {
+            hides++;
+            g_pkgs[i].flags |= PKG_F_PUSHED;
+            if (need_vfs_ino) push_pkg_inos(key, g_pkgs[i].pkg, 0U, 0);
+        }
+    }
 
     if (any_allowlist) {
         for (int i = 0; i < g_pkg_count; i++) {
@@ -1530,8 +1575,13 @@ static int reload_policy_locked(const char *key)
     wait_probe_sync(key);
     write_reload_stamp(fp_hash);
 
-    printf("watched=%d hidden=%d allowed=%d iso=%d paths=%d launcher=%u boot=%u\n",
-           watches, hides, allows, iso_cnt, paths, lc, bc);
+    if (skipped_uninstalled > 0) {
+        printf("watched=%d hidden=%d skipped=%d allowed=%d iso=%d paths=%d launcher=%u boot=%u\n",
+               watches, hides, skipped_uninstalled, allows, iso_cnt, paths, lc, bc);
+    } else {
+        printf("watched=%d hidden=%d allowed=%d iso=%d paths=%d launcher=%u boot=%u\n",
+               watches, hides, allows, iso_cnt, paths, lc, bc);
+    }
     free_packages();
     return 0;
 }

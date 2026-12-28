@@ -1886,6 +1886,289 @@ static void test_v02_beta4_regressions(void)
     printf("[PASS] v02_beta4_regressions\n");
 }
 
+static void pw_fbo_fd(struct parcel_writer *w, int is_compat, uint32_t fd)
+{
+    pw_u32(w, 0x66642A85U); /* BINDER_TYPE_FD */
+    pw_u32(w, 0U);          /* flags */
+    pw_u32(w, fd);          /* handle / fd */
+    pw_u32(w, 0U);          /* cookie lo (or pad) */
+    if (!is_compat) {
+        pw_u32(w, 0U);      /* cookie hi */
+        pw_u32(w, 0U);      /* pad */
+    }
+}
+
+static void pw_shell_cmd(struct parcel_writer *w, int is_compat,
+                         const char *const *args, int argc)
+{
+    pw_init(w);
+    pw_fbo_fd(w, is_compat, 0U);
+    pw_fbo_fd(w, is_compat, 1U);
+    pw_fbo_fd(w, is_compat, 2U);
+    pw_u32(w, (uint32_t)argc);
+    for (int i = 0; i < argc; i++) pw_str16(w, args[i]);
+    pw_u32(w, 0U); /* null ShellCallback */
+    pw_u32(w, 0U); /* null ResultReceiver */
+}
+
+static void pw_pkginfo_splits(struct parcel_writer *w, const char *pkg,
+                              int nsplits, uint32_t pad_words, uint32_t magic_tail)
+{
+    pw_u32(w, 1U);
+    pw_str8(w, pkg);
+    pw_u32(w, (uint32_t)nsplits);
+    for (int i = 0; i < nsplits; i++) {
+        char sp[48];
+        snprintf(sp, sizeof(sp), "config.arm64_v8a_split_module_%02d", i);
+        pw_str8(w, sp);
+    }
+    pw_u32(w, 42U); pw_u32(w, 0U);
+    pw_str8(w, "4.2.0");
+    pw_u32(w, 0U);
+    pw_u32(w, (uint32_t)nsplits);
+    for (int i = 0; i < nsplits; i++) pw_u32(w, (uint32_t)(i + 1));
+    pw_str8(w, NULL);
+    pw_u32(w, 0U); /* sharedUserLabel */
+    /* ApplicationInfo */
+    pw_u32(w, 1U); /* present */
+    pw_u32(w, 0U); /* not squashed */
+    pw_str8(w, "com.example.App");
+    pw_str8(w, pkg);
+    pw_u32(w, 0x7F0A0001U); /* labelRes */
+    pw_u32(w, 0U);          /* nonLocalizedLabel = null */
+    pw_u32(w, 0x7F080001U); /* icon */
+    pw_u32(w, 0U);          /* logo */
+    pw_u32(w, 0xFFFFFFFFU); /* metaData = null */
+    pw_u32(w, 0U);          /* banner */
+    pw_u32(w, 0U);          /* showUserIcon */
+    for (uint32_t i = 0; i < pad_words; i++) pw_u32(w, 0x11223344U);
+    pw_u32(w, magic_tail);
+}
+
+static void test_v02_tests1_fixes(void)
+{
+    char out[512];
+    khush_policy_init();
+    khush_binder_state_init();
+    g_khush.binder_active = 3;
+    g_khush.vfs_mode = 3;
+    g_khush.dents_active = 1;
+    g_khush.prio_mask = 15;
+
+    assert(khush_ctl_exec("code 0 4 36", out, sizeof(out)) == 0); /* getInstalledPackages */
+    assert(khush_ctl_exec("tx_begin", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("watch 10522 63 com.chunqiunativecheck", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("hide 10301 io.github.a13e300.ksuwebui", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("hide 10302 com.rifsxd.ksunext", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("tx_commit", out, sizeof(out)) == 0);
+
+    struct parcel_writer w;
+    struct khush_binder_tx_data tr;
+    int dead = 0;
+
+    /* 1. SHELL_COMMAND_TRANSACTION 64-bit: `pm list packages` -> dead_target */
+    {
+        const char *args[] = { "list", "packages" };
+        pw_shell_cmd(&w, 0, args, 2);
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 0x5F434D44U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8101U, &tr, &dead) == 1);
+        assert(dead == 1);
+    }
+
+    /* 2. `pm list packages -3` and substring filter `pm list packages ksu` -> dead_target */
+    {
+        const char *args1[] = { "list", "packages", "-3" };
+        pw_shell_cmd(&w, 0, args1, 3);
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 0x5F434D44U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8102U, &tr, &dead) == 1);
+        assert(dead == 1);
+
+        const char *args2[] = { "list", "packages", "ksu" };
+        pw_shell_cmd(&w, 0, args2, 3);
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8103U, &tr, &dead) == 1);
+        assert(dead == 1);
+    }
+
+    /* 3. `pm list packages io.github.a13e300.ksuwebui` -> in-place patch, NOT dead_target */
+    {
+        const char *args[] = { "list", "packages", "io.github.a13e300.ksuwebui" };
+        pw_shell_cmd(&w, 0, args, 3);
+        memcpy(g_kbuf, w.buf, w.pos);
+        g_kbuf_size = w.pos;
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 0x5F434D44U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8104U, &tr, &dead) == 1);
+        assert(dead == 0);
+        khush_binder_apply_kbuf_patches(8104U, (void *)1, g_kbuf, 0ULL, g_kbuf_size);
+        assert(memmem(g_kbuf, g_kbuf_size, "k\0s\0u\0w\0e\0b\0u\0i\0", 16U) == NULL);
+        khush_binder_clear_kbuf_patches(8104U);
+    }
+
+    /* 4. `pm path --user 0 io.github.a13e300.ksuwebui` -> in-place patch; visible pkg untouched */
+    {
+        const char *args_hid[] = { "path", "--user", "0", "io.github.a13e300.ksuwebui" };
+        pw_shell_cmd(&w, 0, args_hid, 4);
+        memcpy(g_kbuf, w.buf, w.pos);
+        g_kbuf_size = w.pos;
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 0x5F434D44U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8105U, &tr, &dead) == 1);
+        assert(dead == 0);
+        khush_binder_apply_kbuf_patches(8105U, (void *)1, g_kbuf, 0ULL, g_kbuf_size);
+        assert(memmem(g_kbuf, g_kbuf_size, "k\0s\0u\0w\0e\0b\0u\0i\0", 16U) == NULL);
+        khush_binder_clear_kbuf_patches(8105U);
+
+        const char *args_vis[] = { "path", "com.android.settings" };
+        pw_shell_cmd(&w, 0, args_vis, 2);
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8106U, &tr, &dead) == 0);
+        assert(dead == 0);
+
+        const char *args_feat[] = { "list", "features" };
+        pw_shell_cmd(&w, 0, args_feat, 2);
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8107U, &tr, &dead) == 0);
+        assert(dead == 0);
+    }
+
+    /* 5. `pm -LF`, `pm dump` (no pkg), `pm resolve-activity` -> dead_target; `pm dump <hid>` -> patch */
+    {
+        const char *a1[] = { "-LF" };
+        pw_shell_cmd(&w, 0, a1, 1);
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 0x5F434D44U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8108U, &tr, &dead) == 1 && dead == 1);
+
+        const char *a2[] = { "dump" };
+        pw_shell_cmd(&w, 0, a2, 1);
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8109U, &tr, &dead) == 1 && dead == 1);
+
+        const char *a3[] = { "dump", "com.rifsxd.ksunext" };
+        pw_shell_cmd(&w, 0, a3, 2);
+        memcpy(g_kbuf, w.buf, w.pos);
+        g_kbuf_size = w.pos;
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8110U, &tr, &dead) == 1 && dead == 0);
+        khush_binder_apply_kbuf_patches(8110U, (void *)1, g_kbuf, 0ULL, g_kbuf_size);
+        assert(memmem(g_kbuf, g_kbuf_size, "k\0s\0u\0n\0e\0x\0t\0", 14U) == NULL);
+        khush_binder_clear_kbuf_patches(8110U);
+
+        const char *a4[] = { "resolve-activity", "-a", "android.intent.action.MAIN" };
+        pw_shell_cmd(&w, 0, a4, 3);
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8111U, &tr, &dead) == 1 && dead == 1);
+    }
+
+    /* 6. 32-bit compat SHELL_COMMAND_TRANSACTION (16B FBOs, args_off=48) */
+    {
+        const char *a1[] = { "-P", "com.rifsxd.ksunext" };
+        pw_shell_cmd(&w, 1, a1, 2);
+        memcpy(g_kbuf, w.buf, w.pos);
+        g_kbuf_size = w.pos;
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 0x5F434D44U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8112U, &tr, &dead) == 1 && dead == 0);
+        khush_binder_apply_kbuf_patches(8112U, (void *)1, g_kbuf, 0ULL, g_kbuf_size);
+        assert(memmem(g_kbuf, g_kbuf_size, "k\0s\0u\0n\0e\0x\0t\0", 14U) == NULL);
+        khush_binder_clear_kbuf_patches(8112U);
+
+        const char *a2[] = { "list", "packages" };
+        pw_shell_cmd(&w, 1, a2, 2);
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10522U, 8113U, &tr, &dead) == 1 && dead == 1);
+    }
+
+    /* 7. Rust Binder ioctl path intercepts SHELL_COMMAND_TRANSACTION and restores tr.target */
+    {
+        const char *args[] = { "list", "packages" };
+        pw_shell_cmd(&w, 0, args, 2);
+        uint8_t wbuf[128];
+        uint32_t bc = KHUSH_BC_TRANSACTION;
+        struct khush_binder_tx_data rtr;
+        memset(&rtr, 0, sizeof(rtr));
+        rtr.target = 5ULL;
+        rtr.code = 0x5F434D44U;
+        rtr.data_size = w.pos;
+        rtr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        memcpy(wbuf, &bc, 4U);
+        memcpy(wbuf + 4U, &rtr, sizeof(rtr));
+        struct khush_binder_write_read bwr;
+        memset(&bwr, 0, sizeof(bwr));
+        bwr.write_size = 4U + sizeof(rtr);
+        bwr.write_buffer = (uint64_t)(uintptr_t)wbuf;
+        struct khush_ioctl_ctx ictx;
+        memset(&ictx, 0, sizeof(ictx));
+        assert(khush_binder_on_ioctl_enter_ex(10522U, 8114U, &bwr, 0, 1, &ictx) == 1);
+        struct khush_binder_tx_data patched_tr;
+        memcpy(&patched_tr, wbuf + 4U, sizeof(patched_tr));
+        assert(patched_tr.target == 0x7FFFFFFFULL);
+        khush_binder_on_ioctl_exit(10522U, &ictx);
+        memcpy(&patched_tr, wbuf + 4U, sizeof(patched_tr));
+        assert(patched_tr.target == 5ULL);
+    }
+
+    /* 8. Multi-split PackageInfo (>260B header) starting near o=88 excised via user fallback */
+    {
+        struct parcel_writer req;
+        pw_init(&req);
+        pw_iface_a11(&req, "android.content.pm.IPackageManager");
+        pw_u32(&req, 0U); pw_u32(&req, 0U); pw_u32(&req, 0U);
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 36U; tr.data_size = req.pos; tr.data_buffer = (uint64_t)(uintptr_t)req.buf;
+        assert(khush_binder_plan_tx(10522U, 8115U, &tr, &dead) == 1 && dead == 0);
+
+        struct parcel_writer rep;
+        pw_init(&rep);
+        pw_u32(&rep, 0U); /* no exception */
+        pw_u32(&rep, 1U); /* non-null ParceledListSlice */
+        pw_u32(&rep, 3U); /* orig_N = 3 */
+        pw_str16(&rep, "android.content.pm.PackageInfo");
+        uint32_t items_start = rep.pos;
+        /* Item 0: visible, padded so item 1 starts at rel offset ~92 (near scan_limit=96) */
+        pw_pkginfo_splits(&rep, "com.visible.first", 0, 0U, 0xAAAA0001U);
+        while (((rep.pos - items_start) % 96U) < 84U) pw_u32(&rep, 0x11223344U);
+        /* Item 1: hidden with 6 splitNames (~320B header > 224B overlap) */
+        pw_pkginfo_splits(&rep, "io.github.a13e300.ksuwebui", 6, 4U, 0xBBBB0002U);
+        /* Item 2: visible tail */
+        pw_pkginfo_splits(&rep, "com.visible.last", 0, 12U, 0xCCCC0003U);
+        deliver_reply(10522U, 8115U, KHUSH_BR_REPLY, rep.buf, rep.pos, NULL, 0ULL);
+        assert(khush_read_u32(rep.buf, 8U) == 2U);
+        uint32_t m2 = 0xCCCC0003U;
+        uint8_t *end_mark = (uint8_t *)memmem(rep.buf, rep.pos, &m2, 4U);
+        assert(end_mark != NULL);
+        size_t active_len = (size_t)(end_mark - rep.buf) + 4U;
+        assert(active_len < rep.pos);
+        assert(memmem(rep.buf, active_len, "com.visible.first", 17U) != NULL);
+        assert(memmem(rep.buf, active_len, "io.github.a13e300.ksuwebui", 26U) == NULL);
+        assert(memmem(rep.buf, active_len, "com.visible.last", 16U) != NULL);
+    }
+
+    /* 9. 254-slot hidden package table capacity with 0 drops, 255th drops cleanly */
+    {
+        uint64_t drops_before = __atomic_load_n(&g_khush.stats.policy_drops, __ATOMIC_RELAXED);
+        assert(khush_ctl_exec("tx_begin", out, sizeof(out)) == 0);
+        for (int i = 0; i < 254; i++) {
+            char cmd[96];
+            snprintf(cmd, sizeof(cmd), "hide %u com.test.hid%03d", (unsigned)(12000 + i), i);
+            assert(khush_ctl_exec(cmd, out, sizeof(out)) == 0);
+        }
+        assert(__atomic_load_n(&g_khush.stats.policy_drops, __ATOMIC_RELAXED) == drops_before);
+        assert(khush_ctl_exec("hide 12999 com.test.overflow", out, sizeof(out)) != 0);
+        assert(__atomic_load_n(&g_khush.stats.policy_drops, __ATOMIC_RELAXED) == drops_before + 1ULL);
+        assert(khush_ctl_exec("tx_commit", out, sizeof(out)) == 0);
+        assert(khush_is_pkg_hidden_for_u8(KHUSH_FLAG_BINDER, 0ULL,
+               (const uint8_t *)"com.test.hid253", 15U) == 1);
+        assert(khush_is_pkg_hidden_for_u8(KHUSH_FLAG_BINDER, 0ULL,
+               (const uint8_t *)"com.test.overflow", 17U) == 0);
+    }
+
+    printf("[PASS] v02_tests1_fixes\n");
+}
+
 int main(void)
 {
     test_parcel_parsers();
@@ -1900,6 +2183,7 @@ int main(void)
     test_multithread_policy_stress();
     test_v02_beta2_regressions();
     test_v02_beta4_regressions();
-    printf("ALL 12 SUITES PASSED\n");
+    test_v02_tests1_fixes();
+    printf("ALL 13 SUITES PASSED\n");
     return 0;
 }
