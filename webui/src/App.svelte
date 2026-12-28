@@ -50,7 +50,7 @@
   );
   const isDebug = $derived(store.kv.debug === "1");
   const pageSubtitle = $derived(
-    tab === "settings" ? `v${store.kv.ver || "0.2-tests.1"}${isDebug ? " (Debug)" : ""}` : ""
+    tab === "settings" ? `v${store.kv.ver || "0.2-tests.2"}${isDebug ? " (Debug)" : ""}` : ""
   );
 
   function selectTab(next) {

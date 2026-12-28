@@ -5,10 +5,11 @@
 #include "core.h"
 #include "parcel.h"
 
-#define KHUSH_SLICE_APPINFO     1
-#define KHUSH_SLICE_PKGINFO     2
-#define KHUSH_SLICE_RESOLVEINFO 3
-#define KHUSH_SLICE_MAX_ITEMS   128
+#define KHUSH_SLICE_APPINFO      1
+#define KHUSH_SLICE_PKGINFO      2
+#define KHUSH_SLICE_RESOLVEINFO  3
+#define KHUSH_SLICE_LAUNCHER_ACT 4
+#define KHUSH_SLICE_MAX_ITEMS    176
 #define KHUSH_SLICE_WIN_SIZE    320U
 #define KHUSH_SLICE_OVERLAP     224U
 #define KHUSH_SLICE_MAX_SPAN    131068U
@@ -283,6 +284,16 @@ static int slice_is_resolveinfo_start(const uint8_t *b, uint32_t off, uint32_t e
     return slice_parse_pkg_item_hdr(b, off + 8U, end, 0, pkg_off_out, pkg_len_out, is_u16_out);
 }
 
+/* LauncherActivityInfoInternal: present(1) + mActivityInfo_present(1) + PackageItemInfo(...) */
+__attribute__((__noinline__))
+static int slice_is_launcher_act_start(const uint8_t *b, uint32_t off, uint32_t end,
+                                       uint32_t *pkg_off_out, uint32_t *pkg_len_out, int *is_u16_out)
+{
+    if (off + 44U > end) return 0;
+    if (khush_read_u32(b, off) != 1U || khush_read_u32(b, off + 4U) != 1U) return 0;
+    return slice_parse_pkg_item_hdr(b, off + 8U, end, 0, pkg_off_out, pkg_len_out, is_u16_out);
+}
+
 /* Skip Android 11-17 EX_HAS_NOTED_APPOPS (-127) and EX_HAS_STRICTMODE (-128) reply headers. */
 static inline int khush_skip_reply_headers(uint64_t data_uaddr, uint32_t data_size,
                                            uint32_t *base_off_out)
@@ -429,6 +440,8 @@ static int khush_scan_slice_window(uint64_t data_uaddr, uint32_t start_off,
         }
         else if (slice_kind == KHUSH_SLICE_RESOLVEINFO)
             hit = slice_is_resolveinfo_start(win, o, chunk, &po, &pl, &is_u16);
+        else if (slice_kind == KHUSH_SLICE_LAUNCHER_ACT)
+            hit = slice_is_launcher_act_start(win, o, chunk, &po, &pl, &is_u16);
         if (!hit) continue;
         int m = is_u16 ? khush_is_pkg_hidden_for_u16(wflags, self_key, (const uint16_t *)(win + po), pl)
                        : khush_is_pkg_hidden_for_u8(wflags, self_key, win + po, pl);

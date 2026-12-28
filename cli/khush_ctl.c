@@ -1502,7 +1502,9 @@ static int reload_policy_locked(const char *key)
      * never evict actually-installed packages from the kernel table:
      *   1) Installed packages (uid >= 10000)
      *   2) Uninstalled packages that still have residual directories on disk
-     *   3) Early-boot fallback if packages.list was unavailable (installed_pkg_count == 0) */
+     *   3) Remaining uninstalled hide= entries up to kernel capacity (254) so recently
+     *      uninstalled apps are also scrubbed from getChangedPackages() with 0 drops. */
+    const int k_max_hidden = 254;
     for (int i = 0; i < g_pkg_count; i++) {
         if (!(g_pkgs[i].flags & PKG_F_HIDDEN) || g_pkgs[i].uid < 10000U) continue;
         char cmd[192];
@@ -1514,10 +1516,22 @@ static int reload_policy_locked(const char *key)
             if (need_vfs_ino) push_pkg_inos(key, g_pkgs[i].pkg, uid_to_appid(g_pkgs[i].uid), 0);
         }
     }
+    for (int i = 0; i < g_pkg_count && hides < k_max_hidden; i++) {
+        uint8_t fl = g_pkgs[i].flags;
+        if (!(fl & PKG_F_HIDDEN) || (fl & PKG_F_PUSHED)) continue;
+        if (installed_pkg_count > 0 && !pkg_has_residual_dir(g_pkgs[i].pkg)) continue;
+        char cmd[192];
+        snprintf(cmd, sizeof(cmd), "hide 0 %.95s", g_pkgs[i].pkg);
+        if (send_ctl(key, cmd, out, sizeof(out)) == 0) {
+            hides++;
+            g_pkgs[i].flags |= PKG_F_PUSHED;
+            if (need_vfs_ino) push_pkg_inos(key, g_pkgs[i].pkg, 0U, 0);
+        }
+    }
     for (int i = 0; i < g_pkg_count; i++) {
         uint8_t fl = g_pkgs[i].flags;
         if (!(fl & PKG_F_HIDDEN) || (fl & PKG_F_PUSHED)) continue;
-        if (installed_pkg_count > 0 && !pkg_has_residual_dir(g_pkgs[i].pkg)) {
+        if (hides >= k_max_hidden) {
             skipped_uninstalled++;
             continue;
         }
@@ -1526,7 +1540,6 @@ static int reload_policy_locked(const char *key)
         if (send_ctl(key, cmd, out, sizeof(out)) == 0) {
             hides++;
             g_pkgs[i].flags |= PKG_F_PUSHED;
-            if (need_vfs_ino) push_pkg_inos(key, g_pkgs[i].pkg, 0U, 0);
         }
     }
 

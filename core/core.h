@@ -11,7 +11,7 @@
 #endif
 #include "uapi.h"
 
-#define KHUSH_VERSION             "0.2-tests.1"
+#define KHUSH_VERSION             "0.2-tests.2"
 
 #define KHUSH_MAX_WATCHED_UIDS    64
 #define KHUSH_MAX_HIDDEN_PKGS     254
@@ -75,8 +75,9 @@
 /* 23 = KHUSH_TX_KIND_STR16_LIST (defined in uapi.h) */
 #define KHUSH_TX_KIND_PERM_PKGS_BULK 24
 #define KHUSH_TX_KIND_APPOPS_OP_PKG  25
+#define KHUSH_TX_KIND_INST_SESSION   26
 
-#define KHUSH_TX_KIND_MAX            25
+#define KHUSH_TX_KIND_MAX            26
 
 #define KHUSH_RMODE_NONE             0
 #define KHUSH_RMODE_GENERIC          1

@@ -2169,6 +2169,228 @@ static void test_v02_tests1_fixes(void)
     printf("[PASS] v02_tests1_fixes\n");
 }
 
+static void pw_launcher_act_item(struct parcel_writer *w, const char *pkg, const char *act,
+                                 uint32_t magic_tail)
+{
+    pw_u32(w, 1U); /* slice item present */
+    pw_u32(w, 1U); /* mActivityInfo present */
+    /* ActivityInfo -> ComponentInfo -> PackageItemInfo */
+    pw_str8(w, act);
+    pw_str8(w, pkg);
+    pw_u32(w, 0x7F0A0001U); /* labelRes */
+    pw_u32(w, 0U);          /* nonLocalizedLabel = null */
+    pw_u32(w, 0x7F080001U); /* icon */
+    pw_u32(w, 0U);          /* logo */
+    pw_u32(w, 0xFFFFFFFFU); /* metaData = null */
+    pw_u32(w, 0U);          /* banner */
+    pw_u32(w, 0U);          /* showUserIcon */
+    pw_u32(w, 0U);          /* isArchived */
+    /* Nested ApplicationInfo (squashed=0) — must NOT false-trigger item boundary */
+    pw_u32(w, 0U);          /* not squashed */
+    pw_str8(w, "com.example.App");
+    pw_str8(w, pkg);
+    pw_u32(w, 0x7F0A0001U);
+    pw_u32(w, 0U);
+    pw_u32(w, 0x7F080001U);
+    pw_u32(w, 0U);
+    pw_u32(w, 0xFFFFFFFFU);
+    pw_u32(w, 0U);
+    pw_u32(w, 0U);
+    pw_u32(w, magic_tail);
+}
+
+static void test_v02_tests2_duck_fixes(void)
+{
+    char out[512];
+    khush_policy_init();
+    khush_binder_state_init();
+    g_khush.binder_active = 3;
+    g_khush.vfs_mode = 3;
+    g_khush.dents_active = 1;
+    g_khush.prio_mask = 15;
+
+    assert(khush_ctl_exec("sdk 36", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("code 8 26 1", out, sizeof(out)) == 0);  /* IPackageInstaller.createSession */
+    assert(khush_ctl_exec("code 3 13 5", out, sizeof(out)) == 0);  /* ILauncherApps.getLauncherActivities */
+    assert(khush_ctl_exec("code 4 16 14", out, sizeof(out)) == 0); /* IActivityManager.broadcastIntentWithFeature */
+    assert(khush_ctl_exec("tx_begin", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("watch 10514 63 com.eltavine.duckdetector", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("hide 10301 com.rifsxd.ksunext", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("hide 10302 bin.mt.plus.canary", out, sizeof(out)) == 0);
+    assert(khush_ctl_exec("tx_commit", out, sizeof(out)) == 0);
+
+    struct parcel_writer w;
+    struct khush_binder_tx_data tr;
+    int dead = 0;
+
+    /* 1. IPackageInstaller.createSession(SessionParams) rewrites appPackageName + originatingUid */
+    {
+        pw_init(&w);
+        pw_iface_a11(&w, "android.content.pm.IPackageInstaller");
+        pw_u32(&w, 1U);           /* SessionParams present */
+        pw_u32(&w, 2U);           /* MODE_INHERIT_EXISTING */
+        pw_u32(&w, 0U);           /* installFlags */
+        pw_u32(&w, 0U);           /* installLocation */
+        pw_u32(&w, 0U);           /* installReason */
+        pw_u32(&w, 0U);           /* installScenario (API 31+) */
+        pw_u32(&w, 0xFFFFFFFFU);  /* sizeBytes lo (-1) */
+        pw_u32(&w, 0xFFFFFFFFU);  /* sizeBytes hi (-1) */
+        pw_str16(&w, "com.rifsxd.ksunext");
+        pw_u32(&w, 0xFFFFFFFFU);  /* appIcon = null Parcelable */
+        pw_str16(&w, NULL);       /* appLabel = null */
+        pw_u32(&w, 0xFFFFFFFFU);  /* originatingUri = null Parcelable */
+        pw_u32(&w, 10301U);       /* originatingUid (hidden!) */
+        memcpy(g_kbuf, w.buf, w.pos);
+        g_kbuf_size = w.pos;
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 1U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10514U, 9101U, &tr, &dead) == 1 && dead == 0);
+        khush_binder_apply_kbuf_patches(9101U, (void *)1, g_kbuf, 0ULL, g_kbuf_size);
+        assert(memmem(g_kbuf, g_kbuf_size, "k\0s\0u\0n\0e\0x\0t\0", 14U) == NULL);
+        uint32_t orig_uid_le = 10301U;
+        assert(memmem(g_kbuf, g_kbuf_size, &orig_uid_le, 4U) == NULL);
+        khush_binder_clear_kbuf_patches(9101U);
+
+        /* Visible app in SessionParams stays untouched */
+        pw_init(&w);
+        pw_iface_a11(&w, "android.content.pm.IPackageInstaller");
+        pw_u32(&w, 1U); pw_u32(&w, 2U); pw_u32(&w, 0U); pw_u32(&w, 0U); pw_u32(&w, 0U); pw_u32(&w, 0U);
+        pw_u32(&w, 0xFFFFFFFFU); pw_u32(&w, 0xFFFFFFFFU);
+        pw_str16(&w, "com.android.settings");
+        pw_u32(&w, 0xFFFFFFFFU); pw_str16(&w, NULL); pw_u32(&w, 0xFFFFFFFFU); pw_u32(&w, 0xFFFFFFFFU);
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10514U, 9102U, &tr, &dead) == 0);
+    }
+
+    /* 2. ILauncherApps.getLauncherActivities(null) excises LauncherActivityInfoInternal completely */
+    {
+        pw_init(&w);
+        pw_iface_a11(&w, "android.content.pm.ILauncherApps");
+        pw_str16(&w, "com.eltavine.duckdetector"); /* callingPackage */
+        pw_str16(&w, NULL);                        /* packageName = null (all launcher acts) */
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 5U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10514U, 9103U, &tr, &dead) == 1 && dead == 0);
+
+        struct parcel_writer rep;
+        pw_init(&rep);
+        pw_u32(&rep, 0U); /* no exception */
+        pw_u32(&rep, 1U); /* non-null ParceledListSlice */
+        pw_u32(&rep, 3U); /* orig_N = 3 */
+        pw_str16(&rep, "android.content.pm.LauncherActivityInfoInternal");
+        pw_launcher_act_item(&rep, "com.visible.one", "com.visible.one.Main", 0xDD000001U);
+        pw_launcher_act_item(&rep, "com.rifsxd.ksunext", "com.rifsxd.ksunext.ui.MainActivity", 0xDD000002U);
+        pw_launcher_act_item(&rep, "com.visible.two", "com.visible.two.Main", 0xDD000003U);
+        deliver_reply(10514U, 9103U, KHUSH_BR_REPLY, rep.buf, rep.pos, NULL, 0ULL);
+        assert(khush_read_u32(rep.buf, 8U) == 2U);
+        uint32_t m2 = 0xDD000003U;
+        uint8_t *end_mark = (uint8_t *)memmem(rep.buf, rep.pos, &m2, 4U);
+        assert(end_mark != NULL);
+        size_t active_len = (size_t)(end_mark - rep.buf) + 4U;
+        assert(active_len < rep.pos);
+        assert(memmem(rep.buf, active_len, "com.visible.one", 15U) != NULL);
+        assert(memmem(rep.buf, active_len, "com.visible.two", 15U) != NULL);
+        assert(memmem(rep.buf, active_len, "com.rifsxd.ksunext", 18U) == NULL);
+        assert(memmem(rep.buf, active_len, "z.k", 3U) == NULL);
+    }
+
+    /* 3. Out-of-order broadcast callback restoration for two same-length (18-char) hidden packages */
+    {
+        uint8_t kbuf1[512], kbuf2[512];
+        uint32_t ksz1 = 0, ksz2 = 0;
+
+        /* Broadcast #1: com.rifsxd.ksunext (18 chars) */
+        pw_init(&w);
+        pw_iface_a11(&w, "android.app.IActivityManager");
+        pw_u32(&w, 0U); /* caller */
+        pw_str8(&w, "com.rifsxd.ksunext");
+        pw_str16(&w, "com.rifsxd.ksunext");
+        memcpy(g_kbuf, w.buf, w.pos);
+        g_kbuf_size = w.pos;
+        memset(&tr, 0, sizeof(tr));
+        tr.code = 14U; tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10514U, 9104U, &tr, &dead) == 1 && dead == 0);
+        khush_binder_apply_kbuf_patches(9104U, (void *)1, g_kbuf, 0ULL, g_kbuf_size);
+        memcpy(kbuf1, g_kbuf, g_kbuf_size); ksz1 = (uint32_t)g_kbuf_size;
+        khush_binder_clear_kbuf_patches(9104U);
+        assert(memmem(kbuf1, ksz1, "com.rifsxd.ksunext", 18U) == NULL);
+        assert(memmem(kbuf1, ksz1, "z.ka45678901234567", 18U) != NULL);
+
+        /* Broadcast #2: bin.mt.plus.canary (ALSO 18 chars!) */
+        pw_init(&w);
+        pw_iface_a11(&w, "android.app.IActivityManager");
+        pw_u32(&w, 0U);
+        pw_str8(&w, "bin.mt.plus.canary");
+        pw_str16(&w, "bin.mt.plus.canary");
+        memcpy(g_kbuf, w.buf, w.pos);
+        g_kbuf_size = w.pos;
+        tr.data_size = w.pos; tr.data_buffer = (uint64_t)(uintptr_t)w.buf;
+        assert(khush_binder_plan_tx(10514U, 9105U, &tr, &dead) == 1 && dead == 0);
+        khush_binder_apply_kbuf_patches(9105U, (void *)1, g_kbuf, 0ULL, g_kbuf_size);
+        memcpy(kbuf2, g_kbuf, g_kbuf_size); ksz2 = (uint32_t)g_kbuf_size;
+        khush_binder_clear_kbuf_patches(9105U);
+        assert(memmem(kbuf2, ksz2, "bin.mt.plus.canary", 18U) == NULL);
+        assert(memmem(kbuf2, ksz2, "z.kb45678901234567", 18U) != NULL);
+
+        /* Deliver Callback #2 FIRST via BR_TRANSACTION_SEC_CTX on a DIFFERENT Binder pool thread (tid=9999) */
+        struct parcel_writer cb2;
+        pw_init(&cb2);
+        pw_iface_a11(&cb2, "android.app.IApplicationThread");
+        pw_u32(&cb2, 0U); /* receiver binder */
+        pw_u32(&cb2, 1U); /* Intent present */
+        pw_str8(&cb2, "com.duck.TEST_ACTION");
+        pw_str8(&cb2, "z.kb45678901234567");
+        pw_str16(&cb2, "z.kb45678901234567");
+
+        uint8_t rbuf[128];
+        uint32_t br_sec = KHUSH_BR_TRANSACTION_SEC_CTX;
+        struct khush_binder_tx_data cbtr;
+        memset(&cbtr, 0, sizeof(cbtr));
+        cbtr.code = 23U;
+        cbtr.data_size = cb2.pos;
+        cbtr.data_buffer = (uint64_t)(uintptr_t)cb2.buf;
+        uint64_t secctx = 0ULL;
+        memcpy(rbuf, &br_sec, 4U);
+        memcpy(rbuf + 4U, &cbtr, sizeof(cbtr));
+        memcpy(rbuf + 4U + sizeof(cbtr), &secctx, 8U);
+
+        struct khush_binder_write_read bwr;
+        memset(&bwr, 0, sizeof(bwr));
+        bwr.read_buffer = (uint64_t)(uintptr_t)rbuf;
+        bwr.read_size = sizeof(rbuf);
+        bwr.read_consumed = 0ULL;
+        struct khush_ioctl_ctx ictx;
+        assert(khush_binder_on_ioctl_enter(10514U, 9999U, &bwr, 0, &ictx) == 1);
+        bwr.read_consumed = 4U + sizeof(cbtr) + 8U;
+        khush_binder_on_ioctl_exit(10514U, &ictx);
+        assert(memmem(cb2.buf, cb2.pos, "bin.mt.plus.canary", 18U) != NULL);
+        assert(memmem(cb2.buf, cb2.pos, "b\0i\0n\0.\0m\0t\0.\0p\0l\0u\0s\0.\0c\0a\0n\0a\0r\0y\0", 36U) != NULL);
+        assert(memmem(cb2.buf, cb2.pos, "z.kb", 4U) == NULL);
+
+        /* Deliver Callback #1 SECOND via BR_TRANSACTION (IIntentReceiver) */
+        struct parcel_writer cb1;
+        pw_init(&cb1);
+        pw_iface_a11(&cb1, "android.content.IIntentReceiver");
+        pw_u32(&cb1, 1U);
+        pw_str8(&cb1, "z.ka45678901234567");
+        uint32_t br_tx = KHUSH_BR_TRANSACTION;
+        memset(&cbtr, 0, sizeof(cbtr));
+        cbtr.code = 1U;
+        cbtr.data_size = cb1.pos;
+        cbtr.data_buffer = (uint64_t)(uintptr_t)cb1.buf;
+        memcpy(rbuf, &br_tx, 4U);
+        memcpy(rbuf + 4U, &cbtr, sizeof(cbtr));
+        bwr.read_consumed = 0ULL;
+        assert(khush_binder_on_ioctl_enter(10514U, 9998U, &bwr, 0, &ictx) == 1);
+        bwr.read_consumed = 4U + sizeof(cbtr);
+        khush_binder_on_ioctl_exit(10514U, &ictx);
+        assert(memmem(cb1.buf, cb1.pos, "com.rifsxd.ksunext", 18U) != NULL);
+        assert(memmem(cb1.buf, cb1.pos, "z.ka", 4U) == NULL);
+    }
+
+    printf("[PASS] v02_tests2_duck_fixes\n");
+}
+
 int main(void)
 {
     test_parcel_parsers();
@@ -2184,6 +2406,7 @@ int main(void)
     test_v02_beta2_regressions();
     test_v02_beta4_regressions();
     test_v02_tests1_fixes();
-    printf("ALL 13 SUITES PASSED\n");
+    test_v02_tests2_duck_fixes();
+    printf("ALL 14 SUITES PASSED\n");
     return 0;
 }

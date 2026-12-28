@@ -42,6 +42,7 @@ public final class AidlCodeResolver {
     private static final int KIND_STR16_LIST     = 23;
     private static final int KIND_PERM_PKGS_BULK = 24;
     private static final int KIND_APPOPS_OP_PKG  = 25;
+    private static final int KIND_INST_SESSION   = 26;
 
     private static final Object[][] SPEC = {
         { "android.content.pm.IPackageManager$Stub", IFACE_PMS,
@@ -155,9 +156,18 @@ public final class AidlCodeResolver {
             "isAppInactive", KIND_PKG_ARG0,
             "getAppStandbyBucket", KIND_PKG_ARG0 },
         { "android.content.pm.IPackageInstaller$Stub", IFACE_INST,
+            "createSession", KIND_INST_SESSION,
             "getAllSessions", KIND_BULK_REPLY,
+            "getStagedSessions", KIND_BULK_REPLY,
             "getMySessions", KIND_PKG_ARG0,
-            "getSessionInfo", KIND_BULK_REPLY },
+            "getSessionInfo", KIND_BULK_REPLY,
+            "uninstall", KIND_VERPKG_STR8,
+            "uninstallExistingPackage", KIND_VERPKG_STR8,
+            "installExistingPackage", KIND_PKG_ARG0,
+            "requestArchive", KIND_PKG_ARG0,
+            "requestUnarchive", KIND_PKG_ARG0,
+            "checkInstallConstraints", KIND_PKG_PAIR,
+            "waitForInstallConstraints", KIND_PKG_PAIR },
         { "android.content.pm.IShortcutService$Stub", IFACE_SHORTCUT,
             "getShortcuts", KIND_BULK_REPLY,
             "getShareTargets", KIND_BULK_REPLY },
