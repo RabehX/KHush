@@ -47,11 +47,12 @@
 #ifndef SYS_setns
 #define SYS_setns 268
 #endif
-#define KHUSH_NR_SUPERCALL    45
-#define SUPERCALL_KPM_LOAD    0x1020
-#define SUPERCALL_KPM_UNLOAD  0x1021
-#define SUPERCALL_KPM_CONTROL 0x1022
-#define KP_VER_CODE           0x000e00U
+#define KHUSH_NR_SUPERCALL        45
+#define SUPERCALL_KERNELPATCH_VER 0x1008
+#define SUPERCALL_KPM_LOAD        0x1020
+#define SUPERCALL_KPM_UNLOAD      0x1021
+#define SUPERCALL_KPM_CONTROL     0x1022
+#define KP_VER_CODE               0x000e00U
 
 #define MAX_PKGS      2048
 #define MAX_PKG_LEN   96
@@ -78,6 +79,8 @@ static int g_pkg_count;
 static int g_pkg_cap;
 static char g_user_ids[MAX_USER_IDS][16];
 static int g_user_id_count;
+
+static void getprop_val(const char *prop, char *out, size_t cap);
 
 static void free_packages(void)
 {
@@ -109,9 +112,29 @@ static void release_policy_lock(int fd)
     }
 }
 
-static long kp_ver_cmd(long cmd)
+static uint32_t resolve_kp_ver(const char *key)
 {
-    return ((long)KP_VER_CODE << 32) | (0x1158L << 16) | (cmd & 0xFFFFL);
+    static uint32_t cached_ver;
+    if (cached_ver != 0U) return cached_ver;
+    static const uint32_t probes[] = {
+        KP_VER_CODE, 0x000d00U, 0x000c00U, 0x000b00U, 0x000a00U
+    };
+    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        long sc = ((long)probes[i] << 32) | (0x1158L << 16) | (SUPERCALL_KERNELPATCH_VER & 0xFFFFL);
+        long ver = syscall(KHUSH_NR_SUPERCALL, key, sc);
+        if (ver >= 0x000a00L && ver < 0x01000000L) {
+            cached_ver = (uint32_t)ver;
+            return cached_ver;
+        }
+    }
+    cached_ver = KP_VER_CODE;
+    return cached_ver;
+}
+
+static long kp_ver_cmd(const char *key, long cmd)
+{
+    uint32_t ver = resolve_kp_ver(key);
+    return ((long)ver << 32) | (0x1158L << 16) | (cmd & 0xFFFFL);
 }
 
 static uint32_t to_kdev(dev_t d)
@@ -270,18 +293,18 @@ static long send_ctl(const char *key, const char *args, char *out, size_t cap)
                (unsigned long)cap, 0);
     if (rc == 0 || (rc < 0 && errno != EINVAL)) return rc;
 
-    return syscall(KHUSH_NR_SUPERCALL, key, kp_ver_cmd(SUPERCALL_KPM_CONTROL),
+    return syscall(KHUSH_NR_SUPERCALL, key, kp_ver_cmd(key, SUPERCALL_KPM_CONTROL),
                    KHUSH_MOD_NAME, args, out, (long)cap);
 }
 
 static void wait_probe_sync(const char *key)
 {
     char out[64];
-    for (int i = 0; i < 50; i++) {
+    for (int i = 0; i < 250; i++) {
         long rc = send_ctl(key, "probe_sync", out, sizeof(out));
         if (rc == 0) return;
         if (rc != -EAGAIN && errno != EAGAIN && strstr(out, "pending") == NULL) return;
-        usleep(1000);
+        usleep(2000);
     }
 }
 
@@ -614,6 +637,14 @@ static int scan_pm_list_cmd(const char *cmd, uint8_t add_flags)
 
 static void mark_webview_provider_allowed(void)
 {
+    for (int i = 0; i < g_pkg_count; i++) {
+        const char *p = g_pkgs[i].pkg;
+        if (strcmp(p, "com.google.android.webview") == 0 ||
+            strcmp(p, "com.android.webview") == 0 ||
+            strncmp(p, "com.google.android.trichromelibrary", 35) == 0) {
+            g_pkgs[i].flags |= (PKG_F_ALLOW | PKG_F_SYSTEM);
+        }
+    }
     static const char *const cmds[] = {
         "cmd webviewupdate dump 2>/dev/null",
         "dumpsys webviewupdate 2>/dev/null"
@@ -651,13 +682,22 @@ static void mark_webview_provider_allowed(void)
 
 static void enrich_allowlist_packages(void)
 {
-    int sys_cnt = scan_pm_list_cmd("cmd package list packages -s -U 2>/dev/null", PKG_F_SYSTEM);
+    int sys_cnt = 0;
+    for (int attempt = 0; attempt < 3 && sys_cnt == 0; attempt++) {
+        if (attempt > 0) usleep(250000);
+        sys_cnt = scan_pm_list_cmd("cmd package list packages -s -U 2>/dev/null", PKG_F_SYSTEM);
+    }
     if (sys_cnt == 0) {
         for (int i = 0; i < g_pkg_count; i++) {
             if (g_pkgs[i].flags & PKG_F_SEINFO_SYS) g_pkgs[i].flags |= PKG_F_SYSTEM;
         }
     }
-    int user_cnt = scan_pm_list_cmd("cmd package list packages -3 -U 2>/dev/null", PKG_F_USER);
+    int user_cnt = 0;
+    for (int attempt = 0; attempt < 3 && user_cnt == 0; attempt++) {
+        if (attempt > 0 && sys_cnt == 0) usleep(250000);
+        user_cnt = scan_pm_list_cmd("cmd package list packages -3 -U 2>/dev/null", PKG_F_USER);
+        if (sys_cnt > 0) break; /* 0 third-party apps is valid when pm responded for -s */
+    }
     mark_webview_provider_allowed();
 
     for (int i = 0; i < g_pkg_count; i++) {
@@ -665,6 +705,7 @@ static void enrich_allowlist_packages(void)
         if (fl & (PKG_F_SYSTEM | PKG_F_ALLOW | PKG_F_HIDDEN)) continue;
         uint32_t app_id = uid_to_appid(g_pkgs[i].uid);
         if (app_id < 10000U || app_id >= 20000U) continue;
+        if (sys_cnt == 0 && user_cnt == 0) continue; /* pm offline at early boot; avoid breaking system apps */
         if (user_cnt > 0 && !(fl & PKG_F_USER) && sys_cnt == 0) continue;
         g_pkgs[i].flags |= PKG_F_ISO;
     }
@@ -820,16 +861,21 @@ static void write_reload_stamp(uint64_t stamp)
 
 static int apply_codes_fp(const char *key, FILE *fp)
 {
-    char out[256], line[256], pending_intent_ext[256], pending_uri_flat[256];
+    char out[256], line[256], pending_intent_ext[256], pending_uri_flat[256], pending_sdk[64];
     pending_intent_ext[0] = '\0';
     pending_uri_flat[0] = '\0';
-    int reset_done = 0, n = 0;
+    pending_sdk[0] = '\0';
+    int started = 0, use_tx = 0, sent_sdk = 0, n = 0;
     while (fgets(line, sizeof(line), fp)) {
         line[strcspn(line, "\r\n")] = '\0';
         if (strncmp(line, "code ", 5) == 0) {
-            if (!reset_done) {
-                (void)send_ctl(key, "reset_codes", out, sizeof(out));
-                reset_done = 1;
+            if (!started) {
+                if (send_ctl(key, "codes_begin", out, sizeof(out)) == 0) {
+                    use_tx = 1;
+                } else {
+                    (void)send_ctl(key, "reset_codes", out, sizeof(out));
+                }
+                started = 1;
                 if (pending_intent_ext[0]) {
                     (void)send_ctl(key, pending_intent_ext, out, sizeof(out));
                     pending_intent_ext[0] = '\0';
@@ -838,14 +884,45 @@ static int apply_codes_fp(const char *key, FILE *fp)
                     (void)send_ctl(key, pending_uri_flat, out, sizeof(out));
                     pending_uri_flat[0] = '\0';
                 }
+                if (pending_sdk[0]) {
+                    if (send_ctl(key, pending_sdk, out, sizeof(out)) == 0) sent_sdk = 1;
+                    pending_sdk[0] = '\0';
+                }
             }
             if (send_ctl(key, line, out, sizeof(out)) == 0) n++;
         } else if (strncmp(line, "intent_ext ", 11) == 0) {
-            if (reset_done) (void)send_ctl(key, line, out, sizeof(out));
+            if (started) (void)send_ctl(key, line, out, sizeof(out));
             else snprintf(pending_intent_ext, sizeof(pending_intent_ext), "%s", line);
         } else if (strncmp(line, "uri_flat ", 9) == 0) {
-            if (reset_done) (void)send_ctl(key, line, out, sizeof(out));
+            if (started) (void)send_ctl(key, line, out, sizeof(out));
             else snprintf(pending_uri_flat, sizeof(pending_uri_flat), "%s", line);
+        } else if (strncmp(line, "sdk ", 4) == 0) {
+            if (started) {
+                if (send_ctl(key, line, out, sizeof(out)) == 0) sent_sdk = 1;
+            } else {
+                snprintf(pending_sdk, sizeof(pending_sdk), "%.63s", line);
+            }
+        }
+    }
+    if (use_tx) {
+        if (n > 0) {
+            if (send_ctl(key, "codes_commit", out, sizeof(out)) != 0) {
+                (void)send_ctl(key, "codes_abort", out, sizeof(out));
+                return 0;
+            }
+        } else {
+            (void)send_ctl(key, "codes_abort", out, sizeof(out));
+        }
+    }
+    if (n > 0 && !sent_sdk) {
+        char sdk_prop[32];
+        getprop_val("ro.build.version.sdk", sdk_prop, sizeof(sdk_prop));
+        char *endp = NULL;
+        unsigned long sv = strtoul(sdk_prop, &endp, 10);
+        if (endp && endp != sdk_prop && *endp == '\0' && sv >= 29UL && sv <= 99UL) {
+            char scmd[32];
+            snprintf(scmd, sizeof(scmd), "sdk %lu", sv);
+            (void)send_ctl(key, scmd, out, sizeof(out));
         }
     }
     return n;
@@ -952,7 +1029,11 @@ static void res_env_load_proc(struct res_env *e, pid_t pid)
     size_t used = 0;
     while (used + 1 < cap) {
         ssize_t n = read(fd, buf + used, cap - 1 - used);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         used += (size_t)n;
     }
     close(fd);
@@ -1073,29 +1154,46 @@ static void build_apex_ld_path(char *out, size_t cap)
 
 static int stage_dex_copy(const char *src, const char *dst)
 {
+    (void)mkdir(KHUSH_DATA_DIR, 0700);
+    (void)chmod(KHUSH_DATA_DIR, 0700);
     int sfd = open(src, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) return -1;
-    (void)unlink(dst);
-    int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0444);
+
+    char tmp[320];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", dst, (int)getpid());
+    (void)unlink(tmp);
+    int dfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (dfd < 0) { close(sfd); return -1; }
     char buf[4096];
     int err = 0;
     for (;;) {
         ssize_t n = read(sfd, buf, sizeof(buf));
-        if (n < 0) { err = 1; break; }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            err = 1;
+            break;
+        }
         if (n == 0) break;
         ssize_t off = 0;
         while (off < n) {
             ssize_t w = write(dfd, buf + off, (size_t)(n - off));
-            if (w <= 0) { err = 1; break; }
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                err = 1;
+                break;
+            }
+            if (w == 0) { err = 1; break; }
             off += w;
         }
         if (err) break;
     }
     close(sfd);
-    (void)fchmod(dfd, 0444);
-    close(dfd);
-    if (err) { (void)unlink(dst); return -1; }
+    if (!err && fchmod(dfd, 0400) != 0) err = 1;
+    if (close(dfd) != 0) err = 1;
+    if (err || rename(tmp, dst) != 0) {
+        (void)unlink(tmp);
+        return -1;
+    }
     return 0;
 }
 
@@ -1229,7 +1327,9 @@ static int cmd_resolve_codes(const char *key, const char *dex_arg)
     res_env_put(&env, "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata", 0);
     res_env_put(&env, "ANDROID_ASSETS=/system/app", 0);
 
-    static const char alt_dex[] = "/data/local/tmp/.khush_resolver.dex";
+    /* Remove any legacy world-writable staging file; stage only inside root-owned 0700 KHUSH_DATA_DIR. */
+    (void)unlink("/data/local/tmp/.khush_resolver.dex");
+    static const char alt_dex[] = KHUSH_DATA_DIR "/.khush_resolver.dex";
     int staged = 0;
     uint64_t ns_self = read_mntns_ino(0);
     uint64_t ns_1 = read_mntns_ino(1);
@@ -1305,11 +1405,13 @@ static int reload_policy_locked(const char *key)
         printf("watched=0 hidden=0 allowed=0 iso=0 paths=0\n");
         return 0;
     }
+    (void)chmod(KHUSH_POLICY_FILE, 0600);
 
     int any_allowlist = 0;
     int need_vfs_ino = 0;
     char line[MAX_LINE];
     while (fgets(line, sizeof(line), fp)) {
+        drain_line_tail(fp, line);
         line[strcspn(line, "\r\n")] = '\0';
         if (!line[0] || line[0] == '#') continue;
         if (strncmp(line, "watch=", 6) == 0) {
@@ -1333,6 +1435,7 @@ static int reload_policy_locked(const char *key)
     int watches = 0, hides = 0, allows = 0, iso_cnt = 0, paths = 0;
     uint32_t apps_hidden = 0, iso_total = 0;
     while (fgets(line, sizeof(line), fp)) {
+        drain_line_tail(fp, line);
         line[strcspn(line, "\r\n")] = '\0';
         if (!line[0] || line[0] == '#') continue;
 
@@ -1498,8 +1601,10 @@ static int run_watch_daemon(const char *key)
         (void)chmod(KHUSH_DATA_DIR "/watch.pid", 0600);
     }
 
-    int wd_sys = inotify_add_watch(ino_fd, "/data/system", IN_MOVED_TO);
-    int wd_pol = inotify_add_watch(ino_fd, KHUSH_DATA_DIR, IN_MOVED_TO | IN_CLOSE_WRITE);
+    const uint32_t sys_mask = IN_MOVED_TO | IN_CLOSE_WRITE | IN_CREATE;
+    const uint32_t pol_mask = IN_MOVED_TO | IN_CLOSE_WRITE | IN_CREATE;
+    int wd_sys = inotify_add_watch(ino_fd, "/data/system", sys_mask);
+    int wd_pol = inotify_add_watch(ino_fd, KHUSH_DATA_DIR, pol_mask);
     if (wd_sys < 0 && wd_pol < 0) {
         close(ino_fd);
         return 1;
@@ -1515,6 +1620,13 @@ static int run_watch_daemon(const char *key)
         int need_check = 0;
         for (ssize_t off = 0; off < n; ) {
             const struct inotify_event *ev = (const struct inotify_event *)(evbuf + off);
+            if (ev->mask & IN_IGNORED) {
+                if (ev->wd == wd_sys) wd_sys = inotify_add_watch(ino_fd, "/data/system", sys_mask);
+                if (ev->wd == wd_pol) {
+                    (void)mkdir(KHUSH_DATA_DIR, 0700);
+                    wd_pol = inotify_add_watch(ino_fd, KHUSH_DATA_DIR, pol_mask);
+                }
+            }
             if (ev->len > 0 &&
                 ((ev->wd == wd_sys && strcmp(ev->name, "packages.list") == 0) ||
                  (ev->wd == wd_pol && strcmp(ev->name, "policy.conf") == 0))) {
@@ -1526,7 +1638,9 @@ static int run_watch_daemon(const char *key)
             sleep(1);
             struct pollfd pfd = { .fd = ino_fd, .events = POLLIN, .revents = 0 };
             while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-                if (read(ino_fd, evbuf, sizeof(evbuf)) <= 0) break;
+                ssize_t dn_r = read(ino_fd, evbuf, sizeof(evbuf));
+                if (dn_r < 0 && errno == EINTR) continue;
+                if (dn_r <= 0) break;
             }
             uint64_t cur_fp = 0, saved_fp = 0;
             (void)compute_reload_fingerprint(&cur_fp, NULL);
@@ -1580,8 +1694,9 @@ static int policy_edit_locked(const char *prefix, const char *val, const char *s
 
     FILE *in_fp = fopen(KHUSH_POLICY_FILE, "r");
     if (in_fp) {
-        char buf[256];
+        char buf[MAX_LINE];
         while (fgets(buf, sizeof(buf), in_fp)) {
+            drain_line_tail(in_fp, buf);
             buf[strcspn(buf, "\r\n")] = '\0';
             if (!buf[0]) continue;
             int match = 0;
@@ -1769,6 +1884,24 @@ static int is_global_ksym_type(char c)
     return c == 'T' || c == 'W' || c == 'D' || c == 'B' || c == 'R' || c == 'V';
 }
 
+static volatile sig_atomic_t g_kptr_restore_active;
+static char g_kptr_saved_val[16];
+static size_t g_kptr_saved_len;
+
+static void restore_kptr_signal_handler(int sig)
+{
+    if (g_kptr_restore_active && g_kptr_saved_len > 0) {
+        int fd = open("/proc/sys/kernel/kptr_restrict", O_WRONLY);
+        if (fd >= 0) {
+            if (write(fd, g_kptr_saved_val, g_kptr_saved_len) < 0) {}
+            close(fd);
+        }
+        g_kptr_restore_active = 0;
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 static void bind_elf_kallsyms(uint8_t *buf, size_t len)
 {
     if (!validate_elf64(buf, len)) return;
@@ -1803,8 +1936,26 @@ static void bind_elf_kallsyms(uint8_t *buf, size_t len)
     if (ref_cnt == 0) return;
 
     char saved_kptr[16];
-    int had_kptr = (read_small_file("/proc/sys/kernel/kptr_restrict", saved_kptr, sizeof(saved_kptr)) > 0);
-    if (had_kptr) write_small_file("/proc/sys/kernel/kptr_restrict", "1");
+    int lowered_kptr = 0;
+    struct sigaction old_int, old_term;
+    if (read_small_file("/proc/sys/kernel/kptr_restrict", saved_kptr, sizeof(saved_kptr)) > 0) {
+        long cur_v = strtol(saved_kptr, NULL, 10);
+        if (cur_v >= 2L) {
+            size_t slen = strlen(saved_kptr);
+            if (slen >= sizeof(g_kptr_saved_val)) slen = sizeof(g_kptr_saved_val) - 1;
+            memcpy(g_kptr_saved_val, saved_kptr, slen);
+            g_kptr_saved_val[slen] = '\0';
+            g_kptr_saved_len = slen;
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = restore_kptr_signal_handler;
+            (void)sigaction(SIGINT, &sa, &old_int);
+            (void)sigaction(SIGTERM, &sa, &old_term);
+            g_kptr_restore_active = 1;
+            write_small_file("/proc/sys/kernel/kptr_restrict", "1");
+            lowered_kptr = 1;
+        }
+    }
 
     FILE *fp = fopen("/proc/kallsyms", "r");
     if (fp) {
@@ -1860,13 +2011,19 @@ static void bind_elf_kallsyms(uint8_t *buf, size_t len)
         fclose(fp);
     }
 
+    if (lowered_kptr) {
+        write_small_file("/proc/sys/kernel/kptr_restrict", saved_kptr);
+        g_kptr_restore_active = 0;
+        (void)sigaction(SIGINT, &old_int, NULL);
+        (void)sigaction(SIGTERM, &old_term, NULL);
+    }
+
     for (int i = 0; i < ref_cnt; i++) {
         if (refs[i].quality > 0) {
             syms[refs[i].idx].st_shndx = SHN_ABS;
             syms[refs[i].idx].st_value = refs[i].addr;
         }
     }
-    if (had_kptr) write_small_file("/proc/sys/kernel/kptr_restrict", saved_kptr);
 }
 
 static size_t append_vermagic(uint8_t *dst, size_t pos, const char *req_vm)
@@ -1959,6 +2116,20 @@ static int try_init_module(const uint8_t *buf, size_t len, int *err_out)
     return 0;
 }
 
+static int try_patched_vermagic(const uint8_t *orig_buf, size_t orig_len,
+                                const char *req_vm, int *err_out)
+{
+    uint8_t *work = malloc(orig_len);
+    if (!work) return 0;
+    memcpy(work, orig_buf, orig_len);
+    size_t work_len = orig_len;
+    int ok = 0;
+    if (patch_elf_vermagic(&work, &work_len, req_vm) == 0)
+        ok = try_init_module(work, work_len, err_out);
+    free(work);
+    return ok;
+}
+
 static int cmd_insmod(const char *path)
 {
     int fd = open(path, O_RDONLY);
@@ -1980,10 +2151,17 @@ static int cmd_insmod(const char *path)
     }
     for (size_t got = 0; got < len; ) {
         ssize_t n = read(fd, buf + got, len - got);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) continue;
             free(buf);
             close(fd);
             fprintf(stderr, "insmod read %s failed\n", path);
+            return 1;
+        }
+        if (n == 0) {
+            free(buf);
+            close(fd);
+            fprintf(stderr, "insmod read %s truncated\n", path);
             return 1;
         }
         got += (size_t)n;
@@ -2014,8 +2192,8 @@ static int cmd_insmod(const char *path)
     (void)drain_kmsg(kfd, kmsg, sizeof(kmsg));
     char req_vm[256];
     int got_vm = extract_required_vermagic(kmsg, req_vm, sizeof(req_vm));
-    if (got_vm && patch_elf_vermagic(&buf, &len, req_vm) == 0) {
-        if (try_init_module(buf, len, &err1)) {
+    if (got_vm) {
+        if (try_patched_vermagic(buf, len, req_vm, &err1)) {
             ok = 1;
             goto out;
         }
@@ -2035,8 +2213,7 @@ static int cmd_insmod(const char *path)
             };
             for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
                 snprintf(req_vm, sizeof(req_vm), "%s %s", uts.release, suffixes[i]);
-                if (patch_elf_vermagic(&buf, &len, req_vm) != 0) break;
-                if (try_init_module(buf, len, &err1)) {
+                if (try_patched_vermagic(buf, len, req_vm, &err1)) {
                     ok = 1;
                     goto out;
                 }
@@ -2057,7 +2234,50 @@ out:
     return 1;
 }
 
-static int dump_kernel_trace(const char *key, FILE *fp, int clear_after)
+static void write_trace_body_redacted(FILE *fp, const char *body)
+{
+    const char *p = body;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        const char *sp1 = memchr(p, ' ', len);
+        int keep_tag = 0;
+        if (sp1) {
+            const char *ev = sp1 + 1;
+            size_t rem = len - (size_t)(ev - p);
+            if ((rem >= 5 && memcmp(ev, "init ", 5) == 0) ||
+                (rem >= 6 && memcmp(ev, "calib ", 6) == 0))
+                keep_tag = 1;
+        }
+        if (keep_tag) {
+            fwrite(p, 1, len, fp);
+            fputc('\n', fp);
+        } else {
+            const char *bp = NULL;
+            for (size_t i = 0; i + 3 <= len; i++) {
+                if (p[i] == ' ' && p[i + 1] == 'b' && p[i + 2] == '=') {
+                    bp = p + i + 3;
+                    break;
+                }
+            }
+            if (bp) {
+                const char *q = bp;
+                while ((size_t)(q - p) < len && *q != ' ') q++;
+                fwrite(p, 1, (size_t)(q - p), fp);
+                if ((size_t)(q - p) < len && *q == ' ')
+                    fputs(" [redacted]", fp);
+                fputc('\n', fp);
+            } else {
+                fwrite(p, 1, len, fp);
+                fputc('\n', fp);
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+static int dump_kernel_trace(const char *key, FILE *fp, int clear_after, int redact_tags)
 {
     uint32_t cursor = 0U;
     int got_any = 0;
@@ -2086,7 +2306,8 @@ static int dump_kernel_trace(const char *key, FILE *fp, int clear_after)
             fprintf(fp, "# dropped=%lu\n", dropped);
         }
         if (nl && nl[1]) {
-            fputs(nl + 1, fp);
+            if (redact_tags) write_trace_body_redacted(fp, nl + 1);
+            else fputs(nl + 1, fp);
             got_any = 1;
         }
         if (next_seq <= cursor) break;
@@ -2356,6 +2577,19 @@ static int count_packages_list(void)
     return cnt;
 }
 
+static FILE *open_bugreport_exclusive(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return NULL;
+    FILE *fp = fdopen(fd, "w");
+    if (!fp) {
+        close(fd);
+        (void)unlink(path);
+        return NULL;
+    }
+    return fp;
+}
+
 static int cmd_bugreport(const char *key, const char *out_arg)
 {
     FILE *fp = NULL;
@@ -2366,7 +2600,7 @@ static int cmd_bugreport(const char *key, const char *out_arg)
         fp = stdout;
     } else if (out_arg && out_arg[0]) {
         snprintf(saved_path, sizeof(saved_path), "%.255s", out_arg);
-        fp = fopen(saved_path, "w");
+        fp = open_bugreport_exclusive(saved_path);
     } else {
         time_t now = time(NULL);
         struct tm tmv;
@@ -2379,9 +2613,14 @@ static int cmd_bugreport(const char *key, const char *out_arg)
             "/sdcard/Download", "/storage/emulated/0/Download", KHUSH_DATA_DIR
         };
         for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]) && !fp; i++) {
-            (void)mkdir(dirs[i], 0755);
+            (void)mkdir(dirs[i], strcmp(dirs[i], KHUSH_DATA_DIR) == 0 ? 0700 : 0755);
             snprintf(saved_path, sizeof(saved_path), "%s/khush-bugreport-%s.txt", dirs[i], stamp);
-            fp = fopen(saved_path, "w");
+            fp = open_bugreport_exclusive(saved_path);
+            if (!fp && errno == EEXIST) {
+                snprintf(saved_path, sizeof(saved_path), "%s/khush-bugreport-%s-%d.txt",
+                         dirs[i], stamp, (int)getpid());
+                fp = open_bugreport_exclusive(saved_path);
+            }
         }
     }
     if (!fp) {
@@ -2456,8 +2695,8 @@ static int cmd_bugreport(const char *key, const char *out_arg)
     fprintf(fp, "\n=== Installed Modules ===\n");
     write_installed_modules(fp);
 
-    fprintf(fp, "\n=== Kernel Trace ===\n");
-    (void)dump_kernel_trace(key, fp, 0);
+    fprintf(fp, "\n=== Kernel Trace (tags redacted) ===\n");
+    (void)dump_kernel_trace(key, fp, 0, 1);
 
     fprintf(fp, "\n=== Filtered Kernel Messages ===\n");
     write_filtered_kmsg(fp);
@@ -2467,7 +2706,10 @@ static int cmd_bugreport(const char *key, const char *out_arg)
 
     if (!to_stdout) {
         fclose(fp);
-        (void)chmod(saved_path, 0644);
+        if (strncmp(saved_path, KHUSH_DATA_DIR "/", sizeof(KHUSH_DATA_DIR)) == 0)
+            (void)chmod(saved_path, 0600);
+        else
+            (void)chmod(saved_path, 0640);
         puts(saved_path);
     }
     return 0;
@@ -2534,14 +2776,14 @@ int main(int argc, char **argv)
     }
     if (strcmp(cmd, "insmod") == 0 && argc >= 3) return cmd_insmod(argv[2]);
     if (strcmp(cmd, "load") == 0 && argc >= 3) {
-        long rc = syscall(KHUSH_NR_SUPERCALL, key, kp_ver_cmd(SUPERCALL_KPM_LOAD),
+        long rc = syscall(KHUSH_NR_SUPERCALL, key, kp_ver_cmd(key, SUPERCALL_KPM_LOAD),
                           argv[2], "", NULL);
         if (rc != 0) { fprintf(stderr, "load failed (%ld)\n", rc); return 1; }
         puts("ok");
         return 0;
     }
     if (strcmp(cmd, "unload") == 0) {
-        long rc = syscall(KHUSH_NR_SUPERCALL, key, kp_ver_cmd(SUPERCALL_KPM_UNLOAD),
+        long rc = syscall(KHUSH_NR_SUPERCALL, key, kp_ver_cmd(key, SUPERCALL_KPM_UNLOAD),
                           KHUSH_MOD_NAME, NULL);
         if (rc != 0) { fprintf(stderr, "unload failed (%ld)\n", rc); return 1; }
         puts("ok");
@@ -2592,7 +2834,7 @@ int main(int argc, char **argv)
     if (strcmp(cmd, "list-packages") == 0) return list_packages_json();
     if (strcmp(cmd, "trace") == 0) {
         int clr = (argc >= 3 && strcmp(argv[2], "--clear") == 0);
-        return dump_kernel_trace(key, stdout, clr);
+        return dump_kernel_trace(key, stdout, clr, 0);
     }
     if (strcmp(cmd, "bugreport") == 0) {
         return cmd_bugreport(key, argc >= 3 ? argv[2] : NULL);

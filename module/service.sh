@@ -44,10 +44,25 @@ if [ "${1:-}" = "--resolve-codes" ]; then
     exit 1
 fi
 
-while [ "$(getprop sys.boot_completed)" != "1" ]; do
-    sleep 1
-done
-sleep 2
+RECALIBRATE=0
+if [ "${1:-}" = "--recalibrate" ]; then
+    RECALIBRATE=1
+    if "$CTL" status >/dev/null 2>&1; then
+        echo "khush recalibrate: backend active" >> "$LOG"
+        resolve_aidl_codes || true
+        echo "recalibrate codes: ${CODES_OUT:-none}" >> "$LOG"
+        "$CTL" calibrate >> "$LOG" 2>&1 || true
+        "$CTL" reload >> "$LOG" 2>&1 || true
+        exit 0
+    fi
+fi
+
+if [ "$RECALIBRATE" -eq 0 ]; then
+    while [ "$(getprop sys.boot_completed)" != "1" ]; do
+        sleep 1
+    done
+    sleep 2
+fi
 
 UNAME_R="$(uname -r)"
 KMAJ="${UNAME_R%%.*}"
@@ -67,7 +82,11 @@ esac
 KMI=""
 [ -n "$AGEN" ] && KMI="${AGEN}-${KVER}"
 
-echo "khush boot: uname=$UNAME_R kver=$KVER kmi=${KMI:-none}" > "$LOG"
+if [ "$RECALIBRATE" -eq 1 ]; then
+    echo "khush recalibrate-load: uname=$UNAME_R kver=$KVER kmi=${KMI:-none}" >> "$LOG"
+else
+    echo "khush boot: uname=$UNAME_R kver=$KVER kmi=${KMI:-none}" > "$LOG"
+fi
 chmod 600 "$LOG"
 
 LOADED=0

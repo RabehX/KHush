@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2-beta.4
+
+Security, concurrency, stability, and Binder/VFS coverage hardening across Android 11 to 17 and GKI `5.10` to `6.18`.
+
+- Fix policy bank concurrency races with `SEQ_CST` bank handoff, bounded lock-release wait for active readers, atomic double-buffered transaction code reloads (`codes_begin` / `codes_commit`), and session cleanup on `clear`
+- Fix self-hiding across all Binder and VFS lookup layers so a watched app that is also listed as hidden never hides itself
+- Fix Android 14 to 17 `ParceledListSlice` handling with strict `excise_budget` + in-place sanitization fallback (replacing `dead_target`), null-`applicationInfo` `PackageInfo` support (APEX/archived packages), and 32-bit compat offset relocation
+- Fix `getPackagesHoldingPermissions` flag stripping, split `IAppOpsService` (`checkPackage` vs `checkOperation`/`noteOperation`/`checkOperationRaw`), support Android 14–16 `canPackageQuery(String, String[])`, and add `getLaunchIntentSenderForPackage`, `getIntentSenderWithFeature`/`getIntentSender` (windowed 1024B scan), `getAppOpPermissionPackages`, `requestPackageChecksums`, `getDeclaredSharedLibraries`, `getSharedLibraries`, and additional PMS/Launcher/IMM/Shortcut methods
+- Fix Rust Binder multi-transaction batching with per-patch user restoration, nested synchronous Binder reply stack (LIFO depth 4), LRU stale pool reclamation, and Rust-only Binder `ioctl` resolution
+- Harden ARM64 read-only user writes (two-phase verify-then-commit across page boundaries, `physvirt_offset` linear-map math, `preempt_disable`, 52-bit VA & `KASAN_HW_TAGS` pointer validation) and keep all `core/` stack frames under 512 bytes
+- Add `filename_parentat` LKM VFS coverage, socket-only `writev` filtering across LKM/KPM/in-tree, `filldir64`/`compat_filldir` in-tree hooks, dynamic KPM MTE uaccess fallback, and prevent live KPM unload UAF in `uninstall.sh`
+- Harden `khush-ctl`, `service.sh`, and WebUI: stage `.khush_resolver.dex` in `0700` `/data/adb/khush/` (`O_EXCL|O_NOFOLLOW`, `0400`), protect `policy.conf` (`0600`), auto-allow Trichrome/WebView in Isolation mode, fix `watch-daemon` (`IN_CLOSE_WRITE|IN_CREATE|IN_IGNORED`), redact trace tags in `bugreport`, serialize WebUI syncs, and add `--recalibrate`
+
 ## v0.2-beta.3
 
 Fix `codes=0` (`libnativeloader.so` not found) under `ksud 4.x` isolated mount namespaces.

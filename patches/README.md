@@ -36,7 +36,7 @@ Enable `CONFIG_KHUSH=y` in your defconfig (for example `arch/arm64/configs/gki_d
 | `kernel/sys.c` | `getpriority` / `setpriority` | Return `-ESRCH` if `khush_prio_should_hide(which, who)` is true |
 | `block/ioprio.c` | `ioprio_get` / `ioprio_set` | Return `-ESRCH` if `khush_ioprio_should_hide(which, who)` is true |
 | `kernel/sys.c` | `prctl` | When `option == 0x4B485331`, return `khush_handle_prctl(arg2, arg3, arg4)` (`uid == 0` enforced) |
-| `fs/read_write.c` | `do_writev()` | Call `khush_writev_should_suppress(vec, vlen)` and return early if `> 0` |
+| `fs/read_write.c` | `do_writev()` | Call `khush_writev_should_suppress(fd, vec, vlen)` and return early if `> 0` |
 
 ## 3. Verify
 

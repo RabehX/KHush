@@ -40,6 +40,8 @@ public final class AidlCodeResolver {
     private static final int KIND_PKG_PAIR       = 21;
     private static final int KIND_UID_PAIR       = 22;
     private static final int KIND_STR16_LIST     = 23;
+    private static final int KIND_PERM_PKGS_BULK = 24;
+    private static final int KIND_APPOPS_OP_PKG  = 25;
 
     private static final Object[][] SPEC = {
         { "android.content.pm.IPackageManager$Stub", IFACE_PMS,
@@ -54,6 +56,9 @@ public final class AidlCodeResolver {
             "checkPackageStartable", KIND_PKG_ARG0,
             "getApplicationHiddenSettingAsUser", KIND_PKG_ARG0,
             "isPackageSuspendedForUser", KIND_PKG_ARG0,
+            "isPackageStoppedForUser", KIND_PKG_ARG0,
+            "isPackageQuarantinedForUser", KIND_PKG_ARG0,
+            "isPackageDebuggable", KIND_PKG_ARG0,
             "getTargetSdkVersion", KIND_PKG_ARG0,
             "getSplashScreenTheme", KIND_PKG_ARG0,
             "getUidForSharedUser", KIND_PKG_ARG0,
@@ -61,8 +66,13 @@ public final class AidlCodeResolver {
             "getArchivedPackage", KIND_PKG_ARG0,
             "getArchivedAppIcon", KIND_PKG_ARG0,
             "isAppArchivable", KIND_PKG_ARG0,
+            "getLaunchIntentSenderForPackage", KIND_PKG_ARG0,
+            "requestPackageChecksums", KIND_PKG_ARG0,
+            "getDeclaredSharedLibraries", KIND_PKG_ARG0,
             "checkPermission", KIND_PKG_ARG1,
+            "getPropertyAsUser", KIND_PKG_ARG1,
             "checkSignatures", KIND_PKG_PAIR,
+            "canPackageQuery", KIND_PKG_PAIR,
             "checkUidSignatures", KIND_UID_PAIR,
             "getPackageInfoVersioned", KIND_VERPKG_STR8,
             "getActivityInfo", KIND_COMPNAME_STR16,
@@ -88,11 +98,15 @@ public final class AidlCodeResolver {
             "checkUidPermission", KIND_PERM_UID,
             "getInstalledPackages", KIND_BULK_APPS,
             "getInstalledApplications", KIND_BULK_APPS,
-            "getPackagesHoldingPermissions", KIND_BULK_FLAGS,
+            "getPackagesHoldingPermissions", KIND_PERM_PKGS_BULK,
             "getPersistentApplications", KIND_BULK_FLAGS,
             "getAllPackages", KIND_STR16_LIST,
+            "getAppOpPermissionPackages", KIND_STR16_LIST,
+            "getSharedLibraries", KIND_BULK_REPLY,
             "queryContentProviders", KIND_BULK_REPLY,
             "queryInstrumentation", KIND_BULK_REPLY,
+            "queryInstrumentationAsUser", KIND_BULK_REPLY,
+            "queryProperty", KIND_BULK_REPLY,
             "getChangedPackages", KIND_CHANGED_PKGS },
         { "android.content.pm.IPackageManagerNative$Stub", IFACE_PMN,
             "getPackageUid", KIND_PKG_ARG0,
@@ -105,12 +119,16 @@ public final class AidlCodeResolver {
         { "android.permission.IPermissionManager$Stub", IFACE_PERM,
             "checkPermission", KIND_PKG_ARG0,
             "checkUidPermission", KIND_UID_ARG0,
+            "getPermissionFlags", KIND_PKG_ARG0,
+            "getAllPermissionStates", KIND_PKG_ARG0,
             "getPermissionInfo", KIND_AUTHORITY,
             "queryPermissionsByGroup", KIND_AUTHORITY },
         { "android.content.pm.ILauncherApps$Stub", IFACE_LAUNCHER,
             "getApplicationInfo", KIND_PKG_ARG1,
             "isPackageEnabled", KIND_PKG_ARG1,
-            "getLauncherActivities", KIND_LAUNCHER_ACTS },
+            "getLauncherActivities", KIND_LAUNCHER_ACTS,
+            "getShortcutConfigActivities", KIND_LAUNCHER_ACTS,
+            "getPreInstalledSystemPackages", KIND_STR16_LIST },
         { "android.app.IActivityManager$Stub", IFACE_AM,
             "checkPermission", KIND_PERM_PID_UID,
             "getContentProviderExternal", KIND_AUTHORITY,
@@ -120,10 +138,14 @@ public final class AidlCodeResolver {
             "getRunningAppProcesses", KIND_BULK_REPLY,
             "broadcastIntentWithFeature", KIND_AM_BROADCAST,
             "broadcastIntent", KIND_AM_BROADCAST,
+            "getIntentSenderWithFeature", KIND_AM_BROADCAST,
+            "getIntentSender", KIND_AM_BROADCAST,
             "getContentProvider", KIND_AM_BROADCAST },
         { "com.android.internal.view.IInputMethodManager$Stub", IFACE_IMM,
             "getInputMethodList", KIND_BULK_REPLY,
-            "getEnabledInputMethodList", KIND_BULK_REPLY },
+            "getEnabledInputMethodList", KIND_BULK_REPLY,
+            "getInputMethodListLegacy", KIND_BULK_REPLY,
+            "getEnabledInputMethodListLegacy", KIND_BULK_REPLY },
         { "android.view.accessibility.IAccessibilityManager$Stub", IFACE_A11Y,
             "getInstalledAccessibilityServiceList", KIND_BULK_REPLY,
             "getEnabledAccessibilityServiceList", KIND_BULK_REPLY },
@@ -135,19 +157,32 @@ public final class AidlCodeResolver {
             "getMySessions", KIND_PKG_ARG0,
             "getSessionInfo", KIND_BULK_REPLY },
         { "android.content.pm.IShortcutService$Stub", IFACE_SHORTCUT,
-            "getShortcuts", KIND_BULK_REPLY },
+            "getShortcuts", KIND_BULK_REPLY,
+            "getShareTargets", KIND_BULK_REPLY },
         { "com.android.internal.app.IAppOpsService$Stub", IFACE_APPOPS,
             "checkPackage", KIND_APPOPS_UID_PKG,
-            "checkOperation", KIND_APPOPS_UID_PKG,
-            "noteOperation", KIND_APPOPS_UID_PKG,
+            "checkOperation", KIND_APPOPS_OP_PKG,
+            "noteOperation", KIND_APPOPS_OP_PKG,
+            "checkOperationRaw", KIND_APPOPS_OP_PKG,
             "getPackagesForOps", KIND_BULK_REPLY },
     };
 
     public static void main(String[] args) {
+        int sdk = getSdkInt();
+        if (sdk > 0) System.out.println("sdk " + sdk);
         System.out.println("intent_ext " + (hasIntentExtendedFlags() ? 1 : 0));
         System.out.println("uri_flat " + (hasFlatUriParcel() ? 1 : 0));
         for (Object[] row : SPEC) {
             emit((String) row[0], (Integer) row[1], row);
+        }
+    }
+
+    private static int getSdkInt() {
+        try {
+            Class<?> verCls = Class.forName("android.os.Build$VERSION");
+            return verCls.getField("SDK_INT").getInt(null);
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 
@@ -176,12 +211,7 @@ public final class AidlCodeResolver {
             }
         } catch (Throwable ignored) {
         }
-        try {
-            Class<?> verCls = Class.forName("android.os.Build$VERSION");
-            return verCls.getField("SDK_INT").getInt(null) >= 34;
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return getSdkInt() >= 34;
     }
 
     private static boolean hasIntentExtendedFlags() {
@@ -190,18 +220,28 @@ public final class AidlCodeResolver {
             Class<?> intentCls = Class.forName("android.content.Intent");
             Object p = parcelCls.getMethod("obtain").invoke(null);
             try {
+                final String probePkg = "khush.probe";
                 Object intent = intentCls.getConstructor(String.class).newInstance("a");
-                intentCls.getMethod("setPackage", String.class).invoke(intent, "p");
+                intentCls.getMethod("setPackage", String.class).invoke(intent, probePkg);
                 intentCls.getMethod("writeToParcel", parcelCls, int.class).invoke(intent, p, 0);
                 byte[] bytes = (byte[]) parcelCls.getMethod("marshall").invoke(p);
-                /* mAction("a",8B) + mData/mType/mIdentifier(12B) = 20B;
-                 * mFlags(4B) [+ mExtendedFlags(4B)] -> mPackage("p") at 24 or 28. */
+                /* mAction("a",8B) + mData(0,4B) + mType(-1,4B) + mIdentifier(-1,4B) = 20B;
+                 * scan dynamically for String8(probePkg) to measure mFlags [+ mExtendedFlags]. */
                 if (bytes != null && bytes.length >= 36) {
-                    if (bytes[28] == 1 && bytes[29] == 0 && bytes[30] == 0 && bytes[31] == 0 && bytes[32] == 'p') {
-                        return true;
-                    }
-                    if (bytes[24] == 1 && bytes[25] == 0 && bytes[26] == 0 && bytes[27] == 0 && bytes[28] == 'p') {
-                        return false;
+                    byte[] needle = probePkg.getBytes("US-ASCII");
+                    for (int off = 20; off + 4 + needle.length + 1 <= bytes.length; off += 4) {
+                        if (bytes[off] == needle.length && bytes[off + 1] == 0 &&
+                            bytes[off + 2] == 0 && bytes[off + 3] == 0 &&
+                            bytes[off + 4 + needle.length] == 0) {
+                            boolean match = true;
+                            for (int k = 0; k < needle.length; k++) {
+                                if (bytes[off + 4 + k] != needle[k]) {
+                                    match = false;
+                                    break;
+                                }
+                            }
+                            if (match) return (off - 20) >= 8;
+                        }
                     }
                 }
             } finally {

@@ -44,12 +44,14 @@ export const PROFILES = {
 
 export const DEFAULT_FLAGS = PROFILES.STANDARD;
 
+const MOD_DIR_RE = /^\/[a-zA-Z0-9._/-]+$/;
 let cachedDir = null;
 function modDir() {
   if (!cachedDir) {
     const info = getModuleInfo();
-    cachedDir = typeof info?.moduleDir === "string" && info.moduleDir.startsWith("/")
-      ? info.moduleDir.replace(/\/+$/, "")
+    const raw = typeof info?.moduleDir === "string" ? info.moduleDir.replace(/\/+$/, "") : "";
+    cachedDir = MOD_DIR_RE.test(raw) && !raw.includes("..")
+      ? raw
       : "/data/adb/modules/khush";
   }
   return cachedDir;
@@ -441,6 +443,9 @@ export async function refreshPolicyAndApps() {
   }
 }
 
+let syncInFlight = null;
+let syncDirty = false;
+
 export async function flushSyncNow() {
   clearTimeout(syncTimer);
   syncTimer = null;
@@ -448,15 +453,25 @@ export async function flushSyncNow() {
     store.pendingSync = false;
     return;
   }
-  store.pendingSync = false;
-  store.syncing = true;
-  try {
-    await writeFileAtomic(POLICY_PATH, serializePolicy());
-    await execOk(`'${ctlPath()}' reload`);
-    await refreshStatus();
-  } finally {
-    store.syncing = false;
-  }
+  syncDirty = true;
+  if (syncInFlight) return syncInFlight;
+
+  syncInFlight = (async () => {
+    store.syncing = true;
+    try {
+      while (syncDirty) {
+        syncDirty = false;
+        store.pendingSync = false;
+        await writeFileAtomic(POLICY_PATH, serializePolicy());
+        await execOk(`'${ctlPath()}' reload`);
+        await refreshStatus();
+      }
+    } finally {
+      store.syncing = false;
+      syncInFlight = null;
+    }
+  })();
+  return syncInFlight;
 }
 
 export function syncPolicy() {
@@ -479,15 +494,12 @@ export async function setFilterEnabled(enable) {
 }
 
 export async function recalibrate() {
-  if (!store.loaded) {
-    await execOk(`sh '${modDir()}/service.sh'`).catch(() => {});
+  await execOk(`sh '${modDir()}/service.sh' --recalibrate`).catch(() => {});
+  await refreshStatus();
+  if (store.loaded) {
+    await execOk(`'${ctlPath()}' calibrate`);
     await refreshStatus();
   }
-  if (store.loaded && Number(store.kv.codes || 0) === 0) {
-    await execOk(`sh '${modDir()}/service.sh' --resolve-codes`).catch(() => {});
-  }
-  await execOk(`'${ctlPath()}' calibrate`);
-  await refreshStatus();
 }
 
 export async function readBootLog() {

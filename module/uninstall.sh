@@ -15,5 +15,5 @@ if [ -f /data/adb/khush/watch.pid ]; then
 fi
 
 rmmod khush >/dev/null 2>&1 || true
-[ -x "$MODDIR/bin/khush-ctl" ] && "$MODDIR/bin/khush-ctl" unload >/dev/null 2>&1 || true
+[ -x "$MODDIR/bin/khush-ctl" ] && "$MODDIR/bin/khush-ctl" disable >/dev/null 2>&1 || true
 rm -rf /data/adb/khush

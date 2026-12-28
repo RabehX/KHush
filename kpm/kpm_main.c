@@ -55,6 +55,8 @@ static copy_from_user_nofault_t g_fn_cfu_nf;
 static copy_to_user_nofault_t   g_fn_ctu_nf;
 static std_copy_from_user_t     g_fn_cfu_std;
 static std_copy_to_user_t       g_fn_ctu_std;
+static std_copy_from_user_t     g_fn_arch_cfu;
+static std_copy_to_user_t       g_fn_arch_ctu;
 static sys_gettid_t             g_fn_gettid;
 static khush_d_path_fn_t        g_fn_d_path;
 static khush_fget_fn_t          g_fn_fget;
@@ -91,6 +93,10 @@ int khush_os_copy_from_user(void *dst, const void *uaddr, size_t n)
         if ((raw >> 56) != 0ULL && khush_is_valid_uptr(uaddr, n)) {
             const void *untag = (const void *)(uintptr_t)(raw & 0x00FFFFFFFFFFFFFFULL);
             if (g_fn_cfu_nf(dst, (const void __user *)untag, n) == 0) return 0;
+            if (g_fn_arch_cfu &&
+                g_fn_arch_cfu(dst, (const void __user *)(uintptr_t)(raw & ~(1ULL << 55)),
+                              (unsigned long)n) == 0UL)
+                return 0;
         }
         return -1;
     }
@@ -108,6 +114,10 @@ int khush_os_copy_to_user(void *uaddr, const void *src, size_t n)
         if ((raw >> 56) != 0ULL && khush_is_valid_uptr(uaddr, n)) {
             void *untag = (void *)(uintptr_t)(raw & 0x00FFFFFFFFFFFFFFULL);
             if (g_fn_ctu_nf((void __user *)untag, src, n) == 0) return 0;
+            if (g_fn_arch_ctu &&
+                g_fn_arch_ctu((void *)(uintptr_t)(raw & ~(1ULL << 55)),
+                              src, (unsigned long)n) == 0UL)
+                return 0;
         }
         return -1;
     }
@@ -150,6 +160,8 @@ static int resolve_uaccess(void)
     g_fn_ctu_nf         = (copy_to_user_nofault_t)khush_lookup_first(kpm_lookup_cb, ctu_syms, 2);
     g_fn_cfu_std        = (std_copy_from_user_t)kallsyms_lookup_name("_copy_from_user");
     g_fn_ctu_std        = (std_copy_to_user_t)kallsyms_lookup_name("_copy_to_user");
+    g_fn_arch_cfu       = (std_copy_from_user_t)kallsyms_lookup_name("__arch_copy_from_user");
+    g_fn_arch_ctu       = (std_copy_to_user_t)kallsyms_lookup_name("__arch_copy_to_user");
     g_fn_gettid         = (sys_gettid_t)khush_lookup_first(kpm_lookup_cb, tid_syms, 4);
     g_fn_d_path         = (khush_d_path_fn_t)kallsyms_lookup_name("d_path");
     g_fn_fget           = (khush_fget_fn_t)khush_lookup_first(kpm_lookup_cb, fget_syms, 2);
@@ -363,12 +375,20 @@ static void before_prio_common(hook_fargs3_t *a, void *udata)
 static void before_writev(hook_fargs3_t *a, void *u)
 {
     (void)u;
-    if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_LOGV) || g_khush.log_suppress_total <= 0, 1))
+    if (__builtin_expect(!khush_gate_open(KHUSH_GATE_VFS_LOGV) ||
+                         __atomic_load_n(&g_khush.log_suppress_total, __ATOMIC_RELAXED) <= 0, 1))
+        return;
+    int iovcnt = (int)(long)syscall_argn(a, 2);
+    if (iovcnt < 3 || iovcnt > 8) return;
+    uint32_t uid = (uint32_t)current_uid();
+    if (__builtin_expect(!khush_fast_watch_possible(uid), 1)) return;
+    if (!khush_rt_is_socket_fd((uint32_t)syscall_argn(a, 0), &g_calib, g_ro.cfk,
+                               g_fn_fget, g_fn_fput, g_fn_d_path))
         return;
     long fake_ret = 0;
-    if (khush_should_suppress_writev((uint32_t)current_uid(),
+    if (khush_should_suppress_writev(uid,
                                      (const void *)syscall_argn(a, 1),
-                                     (int)(long)syscall_argn(a, 2), &fake_ret)) {
+                                     iovcnt, &fake_ret)) {
         a->skip_origin = 1;
         a->ret = (uint64_t)fake_ret;
     }
@@ -440,35 +460,6 @@ static void kpm_unhook_all(void)
     }
 }
 
-static void *resolve_rust_binder_ioctl_kpm(void *c_bioctl)
-{
-    uint64_t c_addr = (uint64_t)(uintptr_t)c_bioctl;
-    uint64_t addr = (uint64_t)kallsyms_lookup_name("rust_binder_ioctl");
-    if (khush_is_valid_kptr(addr) && addr != c_addr) return (void *)(uintptr_t)addr;
-
-    uint64_t rfops = (uint64_t)kallsyms_lookup_name("rust_binder_fops");
-    uint64_t cfops = (uint64_t)kallsyms_lookup_name("binder_fops");
-    if (!khush_is_valid_kptr(rfops) || !khush_is_valid_kptr(cfops) ||
-        !khush_is_valid_kptr(c_addr) || !g_ro.cfk)
-        return NULL;
-
-    uint64_t ptrs[32];
-    if (khush_ro_call_cfk(g_ro.cfk, ptrs, (const void *)(uintptr_t)cfops, sizeof(ptrs)) != 0)
-        return NULL;
-    for (int i = 0; i < 32; i++) {
-        if (ptrs[i] != c_addr) continue;
-        uint64_t fn = 0ULL;
-        if (khush_ro_call_cfk(g_ro.cfk, &fn,
-                              (const void *)(uintptr_t)(rfops + (uint64_t)i * sizeof(uint64_t)),
-                              sizeof(fn)) == 0 &&
-            khush_is_valid_kptr(fn) && fn != c_addr) {
-            return (void *)(uintptr_t)fn;
-        }
-        break;
-    }
-    return NULL;
-}
-
 static long khush_init(const char *args, const char *event, void *__user reserved)
 {
     (void)args; (void)event; (void)reserved;
@@ -492,7 +483,9 @@ static long khush_init(const char *args, const char *event, void *__user reserve
         g_fn_bioctl = bio;
         bmask |= (1 << 0);
     }
-    void *rbio = resolve_rust_binder_ioctl_kpm(bio);
+    uint64_t rbio_addr = khush_resolve_rust_binder_ioctl(kpm_lookup_cb, g_ro.cfk,
+                                                         (uint64_t)(uintptr_t)bio, -1);
+    void *rbio = (void *)(uintptr_t)rbio_addr;
     if (rbio && hook_wrap3(rbio, before_rbioctl, after_bioctl, NULL) == HOOK_NO_ERR) {
         g_fn_rbioctl = rbio;
         bmask |= (1 << 0) | (1 << 2);
@@ -524,9 +517,13 @@ static long khush_init(const char *args, const char *event, void *__user reserve
             void *vgn = (void *)kallsyms_lookup_name("vfs_getattr_nosec");
             void *vg  = (void *)kallsyms_lookup_name("vfs_getattr");
             void *vo  = (void *)kallsyms_lookup_name("vfs_open");
+            int vg_calls_vgn = khush_arm64_func_calls_target(g_ro.cfk,
+                                                             (uint64_t)(uintptr_t)vg,
+                                                             (uint64_t)(uintptr_t)vgn);
             if (vgn && hook_wrap4(vgn, before_vfs_path_kpm, NULL, NULL) == HOOK_NO_ERR)
                 g_fn_vgetattr_ns = vgn;
-            if (vg && hook_wrap4(vg, before_vfs_path_kpm, NULL, NULL) == HOOK_NO_ERR)
+            if ((!g_fn_vgetattr_ns || !vg_calls_vgn) &&
+                vg && hook_wrap4(vg, before_vfs_path_kpm, NULL, NULL) == HOOK_NO_ERR)
                 g_fn_vgetattr = vg;
             if (vo && hook_wrap4(vo, before_vfs_path_kpm, NULL, NULL) == HOOK_NO_ERR)
                 g_fn_vopen = vo;
